@@ -587,6 +587,30 @@ impl InferenceProvider for AnthropicProvider {
                 raw_response,
             });
         }
+        if batch.request_counts.succeeded == 0 {
+            let AnthropicBatchRequestCounts {
+                errored,
+                canceled,
+                expired,
+                ..
+            } = batch.request_counts;
+            // Constructing the error logs it; the batch itself is stored as failed.
+            let _ = Error::new(ErrorDetails::InferenceServer {
+                message: format!(
+                    "Anthropic batch `{}` has no successful rows ({errored} errored, {canceled} canceled, {expired} expired); row errors are in {}",
+                    batch.id,
+                    batch.results_url.as_deref().unwrap_or("its results file")
+                ),
+                raw_request: Some(raw_request.clone()),
+                raw_response: Some(raw_response.clone()),
+                provider_type: PROVIDER_TYPE.to_string(),
+                api_type: ApiType::ChatCompletions,
+            });
+            return Ok(PollBatchInferenceResponse::Failed {
+                raw_request,
+                raw_response,
+            });
+        }
         let Some(results_url) = batch.results_url else {
             return Err(Error::new(ErrorDetails::InferenceServer {
                 message: "Anthropic batch ended without a `results_url`".to_string(),
@@ -671,7 +695,16 @@ enum AnthropicBatchProcessingStatus {
 struct AnthropicBatch {
     id: String,
     processing_status: AnthropicBatchProcessingStatus,
+    request_counts: AnthropicBatchRequestCounts,
     results_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicBatchRequestCounts {
+    succeeded: u32,
+    errored: u32,
+    canceled: u32,
+    expired: u32,
 }
 
 /// One line of the batch results file. Only `succeeded` rows carry a `message`; `errored`,
@@ -1237,9 +1270,9 @@ pub enum AnthropicOutputFormat {
 #[derive(Debug, PartialEq, Serialize)]
 pub struct AnthropicOutputConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
-    format: Option<AnthropicOutputFormat>,
+    pub(super) format: Option<AnthropicOutputFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
+    pub(super) effort: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -4429,7 +4462,7 @@ mod batch_tests {
     fn test_batch_status_parses() {
         let batch = parse_batch_response(
             "request",
-            r#"{"id":"msgbatch_123","type":"message_batch","processing_status":"in_progress","results_url":null}"#,
+            r#"{"id":"msgbatch_123","type":"message_batch","processing_status":"in_progress","request_counts":{"processing":1,"succeeded":0,"errored":0,"canceled":0,"expired":0},"results_url":null}"#,
         )
         .expect("batch should parse");
         expect_that!(batch.id, eq("msgbatch_123"));

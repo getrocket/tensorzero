@@ -57,8 +57,9 @@ use crate::tool::ToolCall;
 use uuid::Uuid;
 
 use super::anthropic::{
-    AnthropicMessage, AnthropicMessagesConfig, AnthropicOutputFormat, AnthropicStopReason,
-    AnthropicSystemBlock, AnthropicTool, build_anthropic_tools, collect_all_provider_tools,
+    AnthropicMessage, AnthropicMessagesConfig, AnthropicOutputConfig, AnthropicOutputFormat,
+    AnthropicStopReason, AnthropicSystemBlock, AnthropicTool, build_anthropic_tools,
+    collect_all_provider_tools,
 };
 use super::gcp_vertex_gemini::{GCPVertexCredentials, ShorthandUrl, parse_shorthand_url};
 use super::helpers::{JsonlBatchFileInfo, convert_stream_error, parse_jsonl_batch_file};
@@ -597,6 +598,25 @@ impl InferenceProvider for GCPVertexAnthropicProvider {
                     })?
                     .bytes()
                     .await;
+                if let Ok(bytes) = &data
+                    && let Some(reason) = no_successful_row_reason(bytes)
+                {
+                    // Constructing the error logs it; the batch itself is stored as failed.
+                    let _ = Error::new(ErrorDetails::InferenceServer {
+                        message: format!(
+                            "GCP Vertex Anthropic batch has no successful rows in {}: {reason}",
+                            store_and_path.path
+                        ),
+                        raw_request: Some(raw_request.clone()),
+                        raw_response: Some(raw_response.clone()),
+                        provider_type: PROVIDER_TYPE.to_string(),
+                        api_type: ApiType::ChatCompletions,
+                    });
+                    return Ok(PollBatchInferenceResponse::Failed {
+                        raw_request,
+                        raw_response,
+                    });
+                }
                 let batch_response: ProviderBatchInferenceResponse =
                     parse_jsonl_batch_file::<GCPVertexAnthropicBatchResponseLine, _>(
                         data,
@@ -645,6 +665,28 @@ struct GCPVertexAnthropicBatchResponseLine {
     #[serde(default)]
     status: String,
     response: Box<RawValue>,
+}
+
+/// Vertex reports a job as succeeded even when every row failed, so the rows decide.
+/// Returns `None` when at least one row succeeded, otherwise the reason to report.
+fn no_successful_row_reason(bytes: &[u8]) -> Option<String> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Some("results file is not valid UTF-8".to_string());
+    };
+    let mut first_failure = None;
+    for line in text.lines() {
+        let Ok(row) = serde_json::from_str::<GCPVertexAnthropicBatchResponseLine>(line) else {
+            continue;
+        };
+        if row.status.is_empty() {
+            return None;
+        }
+        first_failure.get_or_insert(row.status);
+    }
+    Some(first_failure.map_or_else(
+        || "no row in the results file could be parsed".to_string(),
+        |status| format!("first row status: {status}"),
+    ))
 }
 
 fn make_provider_batch_inference_output(
@@ -831,14 +873,6 @@ enum GCPVertexAnthropicThinkingConfig {
     },
 }
 
-#[derive(Debug, PartialEq, Serialize)]
-struct GCPVertexAnthropicOutputConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    format: Option<AnthropicOutputFormat>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
-}
-
 #[derive(Debug, Default, PartialEq, Serialize)]
 struct GCPVertexAnthropicRequestBody<'a> {
     anthropic_version: &'static str,
@@ -847,7 +881,7 @@ struct GCPVertexAnthropicRequestBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    output_config: Option<GCPVertexAnthropicOutputConfig>,
+    output_config: Option<AnthropicOutputConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     // This is the system message
     system: Option<Vec<AnthropicSystemBlock<'a>>>,
@@ -888,7 +922,7 @@ fn apply_inference_params(
         match &mut request.output_config {
             Some(config) => config.effort = Some(effort.clone()),
             None => {
-                request.output_config = Some(GCPVertexAnthropicOutputConfig {
+                request.output_config = Some(AnthropicOutputConfig {
                     format: None,
                     effort: Some(effort.clone()),
                 });
@@ -968,14 +1002,12 @@ impl<'a> GCPVertexAnthropicRequestBody<'a> {
             stream: Some(request.stream),
             output_config: match request.json_mode {
                 ModelInferenceRequestJsonMode::Strict => {
-                    request
-                        .output_schema
-                        .map(|schema| GCPVertexAnthropicOutputConfig {
-                            format: Some(AnthropicOutputFormat::JsonSchema {
-                                schema: schema.clone(),
-                            }),
-                            effort: None,
-                        })
+                    request.output_schema.map(|schema| AnthropicOutputConfig {
+                        format: Some(AnthropicOutputFormat::JsonSchema {
+                            schema: schema.clone(),
+                        }),
+                        effort: None,
+                    })
                 }
                 ModelInferenceRequestJsonMode::On | ModelInferenceRequestJsonMode::Off => None,
             },
@@ -2165,7 +2197,7 @@ mod tests {
         // Test that output_config has the effort value
         assert_eq!(
             request.output_config,
-            Some(GCPVertexAnthropicOutputConfig {
+            Some(AnthropicOutputConfig {
                 format: None,
                 effort: Some("low".to_string()),
             }),
@@ -2183,7 +2215,7 @@ mod tests {
         };
         let schema = json!({"type": "object"});
         let mut request = GCPVertexAnthropicRequestBody {
-            output_config: Some(GCPVertexAnthropicOutputConfig {
+            output_config: Some(AnthropicOutputConfig {
                 format: Some(AnthropicOutputFormat::JsonSchema {
                     schema: schema.clone(),
                 }),
@@ -2196,7 +2228,7 @@ mod tests {
 
         assert_eq!(
             request.output_config,
-            Some(GCPVertexAnthropicOutputConfig {
+            Some(AnthropicOutputConfig {
                 format: Some(AnthropicOutputFormat::JsonSchema { schema }),
                 effort: Some("high".to_string()),
             }),
@@ -2299,6 +2331,30 @@ mod batch_tests {
                 .expect_err("failed row should not convert")
                 .to_string(),
             contains_substring("PERMISSION_DENIED")
+        );
+    }
+
+    #[gtest]
+    fn test_no_successful_row_reason() {
+        let failed = format!(
+            r#"{{"custom_id":"{INFERENCE_ID}","status":"PERMISSION_DENIED","response":{{}}}}"#
+        );
+        let succeeded =
+            format!(r#"{{"custom_id":"{INFERENCE_ID}","status":"","response":{{"id":"m"}}}}"#);
+        expect_that!(
+            no_successful_row_reason(failed.as_bytes()),
+            some(contains_substring("PERMISSION_DENIED")),
+            "a file of failed rows reports the first row's status"
+        );
+        expect_that!(
+            no_successful_row_reason(format!("{failed}\n{succeeded}").as_bytes()),
+            none(),
+            "one successful row is enough"
+        );
+        expect_that!(
+            no_successful_row_reason(b"not json"),
+            some(contains_substring("could be parsed")),
+            "unparseable rows are reported"
         );
     }
 
