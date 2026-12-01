@@ -1,0 +1,18 @@
+version: 0.2
+
+# Joins `<version>-arm64` and `<version>-amd64` into the multi-arch `<version>` tag
+# for the gateway and UI in ECR.
+
+phases:
+    pre_build:
+        commands:
+            - export VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/Cargo.toml | head -1)
+            - export ECR_REGISTRY=$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com
+            - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $ECR_REGISTRY
+    build:
+        commands:
+            - |
+              for repo in $ECR_REGISTRY/tensorzero/gateway $ECR_REGISTRY/tensorzero/ui; do
+                docker buildx imagetools create -t $repo:$VERSION $repo:$VERSION-arm64 $repo:$VERSION-amd64
+                docker buildx imagetools inspect $repo:$VERSION
+              done

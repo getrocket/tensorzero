@@ -1,0 +1,78 @@
+version: 0.2
+
+# Builds one image (IMAGE = gateway | ui) for the build machine's architecture and pushes
+# `<version>-<arch>` to ECR. The `manifest` build joins both architectures.
+
+phases:
+    pre_build:
+        commands:
+            - export VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/Cargo.toml | head -1)
+            - export ECR_REGISTRY=$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com
+            - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $ECR_REGISTRY
+            - |
+              case "$IMAGE" in
+                gateway) export DOCKERFILE=crates/gateway/Dockerfile TARGET="--target gateway" ;;
+                ui) export DOCKERFILE=ui/Dockerfile TARGET="" ;;
+                *) echo "Unknown IMAGE: $IMAGE"; exit 1 ;;
+              esac
+            - export ECR_IMAGE=$ECR_REGISTRY/tensorzero/$IMAGE:$VERSION-$ARCH
+            - echo "Building $IMAGE $VERSION for $ARCH"
+    build:
+        commands:
+            - docker build -f $DOCKERFILE $TARGET -t $ECR_IMAGE .
+    post_build:
+        commands:
+            - test "$CODEBUILD_BUILD_SUCCEEDING" = "1"
+            - docker push $ECR_IMAGE
+
+batch:
+    fast-fail: true
+    build-graph:
+        - identifier: gateway_arm64
+          env:
+              type: ARM_CONTAINER
+              image: aws/codebuild/amazonlinux-aarch64-standard:3.0
+              compute-type: BUILD_GENERAL1_XLARGE
+              privileged-mode: true
+              variables:
+                  IMAGE: gateway
+                  ARCH: arm64
+        - identifier: gateway_amd64
+          env:
+              type: LINUX_CONTAINER
+              image: aws/codebuild/standard:7.0
+              compute-type: BUILD_GENERAL1_XLARGE
+              privileged-mode: true
+              variables:
+                  IMAGE: gateway
+                  ARCH: amd64
+        - identifier: ui_arm64
+          env:
+              type: ARM_CONTAINER
+              image: aws/codebuild/amazonlinux-aarch64-standard:3.0
+              compute-type: BUILD_GENERAL1_XLARGE
+              privileged-mode: true
+              variables:
+                  IMAGE: ui
+                  ARCH: arm64
+        - identifier: ui_amd64
+          env:
+              type: LINUX_CONTAINER
+              image: aws/codebuild/standard:7.0
+              compute-type: BUILD_GENERAL1_XLARGE
+              privileged-mode: true
+              variables:
+                  IMAGE: ui
+                  ARCH: amd64
+        - identifier: manifest
+          buildspec: ci/codebuild/buildspec.manifest.yml
+          env:
+              type: LINUX_CONTAINER
+              image: aws/codebuild/standard:7.0
+              compute-type: BUILD_GENERAL1_SMALL
+              privileged-mode: true
+          depend-on:
+              - gateway_arm64
+              - gateway_amd64
+              - ui_arm64
+              - ui_amd64
