@@ -1,10 +1,13 @@
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::io::Write;
 
 use futures::StreamExt;
 use futures::future::try_join_all;
+use object_store::ObjectStoreExt;
 use reqwest_sse_stream::Event;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::fmt::Debug;
 use tensorzero_derive::TensorZeroDeserialize;
 use tokio::time::Instant;
@@ -14,10 +17,12 @@ use super::helpers::{
 };
 use crate::endpoints::inference::InferenceCredentials;
 use crate::error::{DisplayOrDebugGateway, Error, ErrorDetails};
-use crate::http::{TensorZeroEventSource, TensorzeroHttpClient};
+use crate::http::{TensorZeroEventSource, TensorzeroHttpClient, TensorzeroResponseWrapper};
 use crate::inference::InferenceProvider;
-use crate::inference::types::batch::BatchRequestRow;
-use crate::inference::types::batch::PollBatchInferenceResponse;
+use crate::inference::types::batch::{
+    BatchRequestRow, BatchStatus, PollBatchInferenceResponse, ProviderBatchInferenceOutput,
+    ProviderBatchInferenceResponse,
+};
 use crate::inference::types::chat_completion_inference_params::{
     ChatCompletionInferenceParamsV2, warn_inference_parameter_not_supported,
 };
@@ -41,16 +46,23 @@ use crate::providers::anthropic::{
     AnthropicStreamMessage, AnthropicToolChoice, anthropic_to_tensorzero_stream_message,
     handle_anthropic_error,
 };
-use crate::providers::gcp_vertex_gemini::location_subdomain_prefix;
+use crate::providers::gcp_vertex_gemini::{
+    BatchConfig, GCPVertexBatchParams, GCPVertexBatchResponse, GCPVertexBatchResponseOutputInfo,
+    GCPVertexGeminiBatchRequest, GCPVertexGeminiBatchRequestInputConfig,
+    GCPVertexGeminiBatchRequestOutputConfig, GCPVertexGeminiGCSDestination,
+    GCPVertexGeminiGCSSource, GCPVertexJobState, join_cloud_paths, location_subdomain_prefix,
+    make_gcp_object_store,
+};
 use crate::tool::ToolCall;
 use uuid::Uuid;
 
 use super::anthropic::{
-    AnthropicMessage, AnthropicMessagesConfig, AnthropicStopReason, AnthropicSystemBlock,
-    AnthropicTool, build_anthropic_tools, collect_all_provider_tools,
+    AnthropicMessage, AnthropicMessagesConfig, AnthropicOutputConfig, AnthropicOutputFormat,
+    AnthropicStopReason, AnthropicSystemBlock, AnthropicTool, build_anthropic_tools,
+    collect_all_provider_tools,
 };
 use super::gcp_vertex_gemini::{GCPVertexCredentials, ShorthandUrl, parse_shorthand_url};
-use super::helpers::convert_stream_error;
+use super::helpers::{JsonlBatchFileInfo, convert_stream_error, parse_jsonl_batch_file};
 
 /// Implements a subset of the GCP Vertex Gemini API as documented [here](https://cloud.google.com/vertex-ai/docs/reference/rest/v1/projects.locations.publishers.models/generateContent) for non-streaming
 /// and [here](https://cloud.google.com/vertex-ai/docs/reference/rest/v1/projects.locations.publishers.models/streamGenerateContent) for streaming
@@ -67,6 +79,7 @@ pub struct GCPVertexAnthropicProvider {
     #[serde(skip)]
     credentials: GCPVertexCredentials,
     provider_tools: Vec<serde_json::Value>,
+    batch_config: Option<BatchConfig>,
 }
 
 fn handle_gcp_error(
@@ -150,6 +163,7 @@ impl GCPVertexAnthropicProvider {
             audience,
             credentials,
             provider_tools: vec![],
+            batch_config: None,
         })
     }
 
@@ -159,6 +173,7 @@ impl GCPVertexAnthropicProvider {
         project_id: String,
         credentials: GCPVertexCredentials,
         provider_tools: Vec<serde_json::Value>,
+        batch_config: Option<BatchConfig>,
     ) -> Self {
         let location_prefix = location_subdomain_prefix(&location);
 
@@ -177,6 +192,7 @@ impl GCPVertexAnthropicProvider {
             audience,
             credentials,
             provider_tools,
+            batch_config,
         }
     }
 
@@ -353,27 +369,427 @@ impl InferenceProvider for GCPVertexAnthropicProvider {
 
     async fn start_batch_inference<'a>(
         &'a self,
-        _requests: &'a [ModelInferenceRequest<'_>],
-        _client: &'a TensorzeroHttpClient,
-        _dynamic_api_keys: &'a InferenceCredentials,
+        requests: &'a [ModelInferenceRequest<'_>],
+        http_client: &'a TensorzeroHttpClient,
+        dynamic_api_keys: &'a InferenceCredentials,
     ) -> Result<StartBatchProviderInferenceResponse, Error> {
-        Err(ErrorDetails::UnsupportedModelProviderForBatchInference {
-            provider_type: "GCP Vertex Anthropic".to_string(),
+        let Some(batch_config) = &self.batch_config else {
+            return Err(ErrorDetails::Config {
+                message: "Missing config section: `[provider_types.gcp_vertex_anthropic.batch]`"
+                    .to_string(),
+            }
+            .into());
+        };
+
+        let auth_headers = self
+            .credentials
+            .get_auth_headers(&self.audience, dynamic_api_keys)
+            .await
+            .map_err(|e| e.log())?;
+
+        let mut raw_requests = Vec::with_capacity(requests.len());
+        let mut jsonl_data = Vec::new();
+        for request in requests {
+            let mut body =
+                GCPVertexAnthropicRequestBody::new(self.model_id(), request, &self.provider_tools)
+                    .await?;
+            body.stream = None;
+            let line = serde_json::to_string(&GCPVertexAnthropicBatchLine {
+                custom_id: request.inference_id,
+                request: body,
+            })
+            .map_err(|e| {
+                Error::new(ErrorDetails::Serialization {
+                    message: format!(
+                        "Error serializing request: {}",
+                        DisplayOrDebugGateway::new(e)
+                    ),
+                })
+            })?;
+            writeln!(jsonl_data, "{line}").map_err(|e| {
+                Error::new(ErrorDetails::Serialization {
+                    message: format!("Error writing to JSONL: {}", DisplayOrDebugGateway::new(e)),
+                })
+            })?;
+            raw_requests.push(line);
         }
-        .into())
+
+        let batch_id = Uuid::now_v7();
+        let input_source_url = join_cloud_paths(
+            &batch_config.input_uri_prefix,
+            &format!("tensorzero-batch-input-{batch_id}.jsonl"),
+        );
+
+        // The same credentials write to Google Cloud Storage and call the Vertex API.
+        let store_and_path =
+            make_gcp_object_store(&input_source_url, &self.credentials, dynamic_api_keys).await?;
+        store_and_path
+            .store
+            .put(&store_and_path.path, jsonl_data.into())
+            .await
+            .map_err(|e| {
+                Error::new(ErrorDetails::Serialization {
+                    message: format!(
+                        "Error uploading JSONL to object store: {}",
+                        DisplayOrDebugGateway::new(e)
+                    ),
+                })
+            })?;
+
+        let request_body = GCPVertexGeminiBatchRequest {
+            display_name: format!("tensorzero-batch-{batch_id}"),
+            model: format!("publishers/anthropic/models/{}", self.model_id),
+            input_config: GCPVertexGeminiBatchRequestInputConfig::Jsonl {
+                gcs_source: GCPVertexGeminiGCSSource {
+                    uris: input_source_url,
+                },
+            },
+            output_config: GCPVertexGeminiBatchRequestOutputConfig::Jsonl {
+                gcs_destination: GCPVertexGeminiGCSDestination {
+                    output_uri_prefix: join_cloud_paths(
+                        &batch_config.output_uri_prefix,
+                        &format!("tensorzero-batch-output-{batch_id}"),
+                    ),
+                },
+            },
+        };
+        let raw_request = serde_json::to_string(&request_body).map_err(|e| {
+            Error::new(ErrorDetails::Serialization {
+                message: format!(
+                    "Error serializing request: {}",
+                    DisplayOrDebugGateway::new(e)
+                ),
+            })
+        })?;
+
+        let res = http_client
+            .post(batch_config.batch_request_url.clone())
+            .headers(auth_headers)
+            .body(raw_request.clone())
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .send()
+            .await
+            .map_err(|e| {
+                Error::new(ErrorDetails::InferenceClient {
+                    status_code: e.status(),
+                    message: format!("Error sending request: {}", DisplayOrDebugGateway::new(e)),
+                    provider_type: PROVIDER_TYPE.to_string(),
+                    api_type: ApiType::ChatCompletions,
+                    raw_request: Some(raw_request.clone()),
+                    raw_response: None,
+                })
+            })?;
+        let raw_response = read_batch_job_response(res, &raw_request).await?;
+        let response = parse_batch_job_response(&raw_request, &raw_response)?;
+
+        let batch_params = GCPVertexBatchParams {
+            job_url_suffix: response.name,
+        };
+        Ok(StartBatchProviderInferenceResponse {
+            batch_id,
+            batch_params: serde_json::to_value(batch_params).map_err(|e| {
+                Error::new(ErrorDetails::Serialization {
+                    message: format!(
+                        "Error serializing batch params: {}",
+                        DisplayOrDebugGateway::new(e)
+                    ),
+                })
+            })?,
+            raw_requests,
+            raw_request,
+            raw_response,
+            status: BatchStatus::Pending,
+            errors: Vec::new(),
+        })
     }
 
     async fn poll_batch_inference<'a>(
         &'a self,
-        _batch_request: &'a BatchRequestRow<'a>,
-        _http_client: &'a TensorzeroHttpClient,
-        _dynamic_api_keys: &'a InferenceCredentials,
+        batch_request: &'a BatchRequestRow<'a>,
+        http_client: &'a TensorzeroHttpClient,
+        dynamic_api_keys: &'a InferenceCredentials,
     ) -> Result<PollBatchInferenceResponse, Error> {
-        Err(ErrorDetails::UnsupportedModelProviderForBatchInference {
-            provider_type: PROVIDER_TYPE.to_string(),
+        let Some(batch_config) = &self.batch_config else {
+            return Err(ErrorDetails::Config {
+                message: "Missing config section: `[provider_types.gcp_vertex_anthropic.batch]`"
+                    .to_string(),
+            }
+            .into());
+        };
+
+        let auth_headers = self
+            .credentials
+            .get_auth_headers(&self.audience, dynamic_api_keys)
+            .await
+            .map_err(|e| e.log())?;
+
+        let batch_params: GCPVertexBatchParams = serde_json::from_value(
+            batch_request.batch_params.clone().into_owned(),
+        )
+        .map_err(|e| {
+            Error::new(ErrorDetails::Serialization {
+                message: format!(
+                    "Error deserializing batch params: {}",
+                    DisplayOrDebugGateway::new(e)
+                ),
+            })
+        })?;
+        let raw_request = batch_config.job_url(&batch_params.job_url_suffix);
+
+        let res = http_client
+            .get(raw_request.clone())
+            .headers(auth_headers)
+            .send()
+            .await
+            .map_err(|e| {
+                Error::new(ErrorDetails::InferenceClient {
+                    status_code: e.status(),
+                    message: format!("Error sending request: {}", DisplayOrDebugGateway::new(e)),
+                    provider_type: PROVIDER_TYPE.to_string(),
+                    api_type: ApiType::ChatCompletions,
+                    raw_request: Some(raw_request.clone()),
+                    raw_response: None,
+                })
+            })?;
+        let raw_response = read_batch_job_response(res, &raw_request).await?;
+        let response = parse_batch_job_response(&raw_request, &raw_response)?;
+
+        match response.state {
+            GCPVertexJobState::Pending
+            | GCPVertexJobState::Running
+            | GCPVertexJobState::Queued
+            | GCPVertexJobState::Paused
+            | GCPVertexJobState::Updating
+            | GCPVertexJobState::Unspecified => Ok(PollBatchInferenceResponse::Pending {
+                raw_request,
+                raw_response,
+            }),
+            GCPVertexJobState::Succeeded | GCPVertexJobState::PartiallySucceeded => {
+                let Some(GCPVertexBatchResponseOutputInfo::Gcs {
+                    gcs_output_directory,
+                }) = response.output_info
+                else {
+                    return Err(Error::new(ErrorDetails::InferenceServer {
+                        message: format!(
+                            "GCP Vertex Anthropic batch job has no output info in state {:?}",
+                            response.state
+                        ),
+                        raw_request: Some(raw_request),
+                        raw_response: Some(raw_response),
+                        provider_type: PROVIDER_TYPE.to_string(),
+                        api_type: ApiType::ChatCompletions,
+                    }));
+                };
+                // Vertex writes the results to `predictions.jsonl` in the job's output directory.
+                let store_and_path = make_gcp_object_store(
+                    &join_cloud_paths(&gcs_output_directory, "predictions.jsonl"),
+                    &self.credentials,
+                    dynamic_api_keys,
+                )
+                .await?;
+                let data = store_and_path
+                    .store
+                    .get(&store_and_path.path)
+                    .await
+                    .map_err(|e| {
+                        Error::new(ErrorDetails::InternalError {
+                            message: format!("Failed to get GCS object: {e}"),
+                        })
+                    })?
+                    .bytes()
+                    .await;
+                if let Ok(bytes) = &data
+                    && let Some(reason) = no_successful_row_reason(bytes)
+                {
+                    // Constructing the error logs it; the batch itself is stored as failed.
+                    let _ = Error::new(ErrorDetails::InferenceServer {
+                        message: format!(
+                            "GCP Vertex Anthropic batch has no successful rows in {}: {reason}",
+                            store_and_path.path
+                        ),
+                        raw_request: Some(raw_request.clone()),
+                        raw_response: Some(raw_response.clone()),
+                        provider_type: PROVIDER_TYPE.to_string(),
+                        api_type: ApiType::ChatCompletions,
+                    });
+                    return Ok(PollBatchInferenceResponse::Failed {
+                        raw_request,
+                        raw_response,
+                    });
+                }
+                let batch_response: ProviderBatchInferenceResponse =
+                    parse_jsonl_batch_file::<GCPVertexAnthropicBatchResponseLine, _>(
+                        data,
+                        JsonlBatchFileInfo {
+                            provider_type: PROVIDER_TYPE.to_string(),
+                            raw_request,
+                            raw_response,
+                            file_id: store_and_path.path.to_string(),
+                        },
+                        ApiType::ChatCompletions,
+                        |line| {
+                            make_provider_batch_inference_output(
+                                line,
+                                &batch_request.model_name,
+                                &batch_request.model_provider_name,
+                            )
+                        },
+                    )
+                    .await?;
+                Ok(PollBatchInferenceResponse::Completed(batch_response))
+            }
+            GCPVertexJobState::Failed
+            | GCPVertexJobState::Cancelling
+            | GCPVertexJobState::Expired
+            | GCPVertexJobState::Cancelled
+            | GCPVertexJobState::Unknown => Ok(PollBatchInferenceResponse::Failed {
+                raw_request,
+                raw_response,
+            }),
         }
-        .into())
     }
+}
+
+/// One line of the JSONL input file for a Vertex Anthropic batch prediction job.
+#[derive(Serialize)]
+struct GCPVertexAnthropicBatchLine<'a> {
+    custom_id: Uuid,
+    request: GCPVertexAnthropicRequestBody<'a>,
+}
+
+/// One line of the JSONL output file. A failed row has a non-empty `status` holding the error
+/// and an empty `response` object.
+#[derive(Deserialize)]
+struct GCPVertexAnthropicBatchResponseLine {
+    custom_id: String,
+    #[serde(default)]
+    status: String,
+    response: Box<RawValue>,
+}
+
+/// Vertex reports a job as succeeded even when every row failed, so the rows decide.
+/// Returns `None` when at least one row succeeded, otherwise the reason to report.
+fn no_successful_row_reason(bytes: &[u8]) -> Option<String> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Some("results file is not valid UTF-8".to_string());
+    };
+    let mut first_failure = None;
+    for line in text.lines() {
+        let Ok(row) = serde_json::from_str::<GCPVertexAnthropicBatchResponseLine>(line) else {
+            continue;
+        };
+        if row.status.is_empty() {
+            return None;
+        }
+        first_failure.get_or_insert(row.status);
+    }
+    Some(first_failure.map_or_else(
+        || "no row in the results file could be parsed".to_string(),
+        |status| format!("first row status: {status}"),
+    ))
+}
+
+fn make_provider_batch_inference_output(
+    line: GCPVertexAnthropicBatchResponseLine,
+    model_name: &str,
+    provider_name: &str,
+) -> Result<ProviderBatchInferenceOutput, Error> {
+    let raw_response = line.response.get().to_string();
+    if !line.status.is_empty() {
+        return Err(Error::new(ErrorDetails::InferenceServer {
+            message: format!(
+                "GCP Vertex Anthropic batch row `{}` failed: {}",
+                line.custom_id, line.status
+            ),
+            raw_request: None,
+            raw_response: Some(raw_response),
+            provider_type: PROVIDER_TYPE.to_string(),
+            api_type: ApiType::ChatCompletions,
+        }));
+    }
+    let id = Uuid::parse_str(&line.custom_id).map_err(|e| {
+        Error::new(ErrorDetails::InternalError {
+            message: format!("Invalid inference ID `{}`: {e}", line.custom_id),
+        })
+    })?;
+    let response: GCPVertexAnthropicResponse =
+        serde_json::from_str(&raw_response).map_err(|e| {
+            Error::new(ErrorDetails::InferenceServer {
+                message: format!("Error deserializing batch response: {e}"),
+                raw_request: None,
+                raw_response: Some(raw_response.clone()),
+                provider_type: PROVIDER_TYPE.to_string(),
+                api_type: ApiType::ChatCompletions,
+            })
+        })?;
+    let output = response
+        .content
+        .into_iter()
+        .map(|block| convert_to_output(model_name, provider_name, block))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ProviderBatchInferenceOutput {
+        id,
+        output,
+        raw_response,
+        usage: response.usage.into_usage(),
+        finish_reason: response
+            .stop_reason
+            .map(AnthropicStopReason::into_finish_reason),
+    })
+}
+
+async fn read_batch_job_response(
+    res: TensorzeroResponseWrapper,
+    raw_request: &str,
+) -> Result<String, Error> {
+    let status = res.status();
+    let raw_response = res.text().await.map_err(|e| {
+        Error::new(ErrorDetails::InferenceServer {
+            message: format!(
+                "Error reading batch job response: {}",
+                DisplayOrDebugGateway::new(e)
+            ),
+            raw_request: Some(raw_request.to_string()),
+            raw_response: None,
+            provider_type: PROVIDER_TYPE.to_string(),
+            api_type: ApiType::ChatCompletions,
+        })
+    })?;
+    if status.is_success() {
+        return Ok(raw_response);
+    }
+    if status.is_client_error() {
+        return Err(Error::new(ErrorDetails::InferenceClient {
+            message: raw_response.clone(),
+            status_code: Some(status),
+            raw_request: Some(raw_request.to_string()),
+            raw_response: Some(raw_response),
+            provider_type: PROVIDER_TYPE.to_string(),
+            api_type: ApiType::ChatCompletions,
+        }));
+    }
+    Err(Error::new(ErrorDetails::InferenceServer {
+        message: raw_response.clone(),
+        raw_request: Some(raw_request.to_string()),
+        raw_response: Some(raw_response),
+        provider_type: PROVIDER_TYPE.to_string(),
+        api_type: ApiType::ChatCompletions,
+    }))
+}
+
+fn parse_batch_job_response(
+    raw_request: &str,
+    raw_response: &str,
+) -> Result<GCPVertexBatchResponse, Error> {
+    serde_json::from_str(raw_response).map_err(|e| {
+        Error::new(ErrorDetails::InferenceServer {
+            message: format!("Error parsing JSON response: {e}: {raw_response}"),
+            raw_request: Some(raw_request.to_string()),
+            raw_response: Some(raw_response.to_string()),
+            provider_type: PROVIDER_TYPE.to_string(),
+            api_type: ApiType::ChatCompletions,
+        })
+    })
 }
 
 /// Maps events from Anthropic into the TensorZero format
@@ -457,12 +873,6 @@ enum GCPVertexAnthropicThinkingConfig {
     },
 }
 
-#[derive(Debug, PartialEq, Serialize)]
-struct GCPVertexAnthropicOutputConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
-}
-
 #[derive(Debug, Default, PartialEq, Serialize)]
 struct GCPVertexAnthropicRequestBody<'a> {
     anthropic_version: &'static str,
@@ -471,7 +881,7 @@ struct GCPVertexAnthropicRequestBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    output_config: Option<GCPVertexAnthropicOutputConfig>,
+    output_config: Option<AnthropicOutputConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     // This is the system message
     system: Option<Vec<AnthropicSystemBlock<'a>>>,
@@ -509,9 +919,15 @@ fn apply_inference_params(
 
     if let Some(effort) = reasoning_effort {
         request.thinking = Some(GCPVertexAnthropicThinkingConfig::Adaptive { r#type: "adaptive" });
-        request.output_config = Some(GCPVertexAnthropicOutputConfig {
-            effort: Some(effort.clone()),
-        });
+        match &mut request.output_config {
+            Some(config) => config.effort = Some(effort.clone()),
+            None => {
+                request.output_config = Some(AnthropicOutputConfig {
+                    format: None,
+                    effort: Some(effort.clone()),
+                });
+            }
+        }
     }
 
     if let Some(budget_tokens) = thinking_budget_tokens {
@@ -561,7 +977,6 @@ impl<'a> GCPVertexAnthropicRequestBody<'a> {
             .await?
             .into_iter()
             .collect::<Vec<_>>();
-        // GCP Vertex Anthropic doesn't support structured outputs or JSON mode
         warn_gcp_vertex_anthropic_json_mode(request.json_mode, &request.function_type);
 
         // GCP Vertex Anthropic doesn't support strict mode for tools
@@ -585,7 +1000,17 @@ impl<'a> GCPVertexAnthropicRequestBody<'a> {
             messages,
             max_tokens,
             stream: Some(request.stream),
-            output_config: None,
+            output_config: match request.json_mode {
+                ModelInferenceRequestJsonMode::Strict => {
+                    request.output_schema.map(|schema| AnthropicOutputConfig {
+                        format: Some(AnthropicOutputFormat::JsonSchema {
+                            schema: schema.clone(),
+                        }),
+                        effort: None,
+                    })
+                }
+                ModelInferenceRequestJsonMode::On | ModelInferenceRequestJsonMode::Off => None,
+            },
             system,
             temperature: request.temperature,
             thinking: None,
@@ -645,7 +1070,7 @@ fn get_default_max_tokens(model_id: &str) -> Result<u32, Error> {
     }
 }
 
-/// Warn if json_mode is on or strict since GCP Vertex Anthropic doesn't support JSON mode or structured outputs
+/// Warn if json_mode is on, since GCP Vertex Anthropic has no JSON mode. `strict` uses structured outputs.
 fn warn_gcp_vertex_anthropic_json_mode(
     json_mode: ModelInferenceRequestJsonMode,
     function_type: &FunctionType,
@@ -658,17 +1083,10 @@ fn warn_gcp_vertex_anthropic_json_mode(
             tracing::warn!(
                 "GCP Vertex Anthropic does not support JSON mode. \
                 The model will be asked to produce JSON but output is not guaranteed to be valid JSON. \
-                For guaranteed JSON output, use direct Anthropic."
+                For guaranteed JSON output, use `json_mode = \"strict\"`."
             );
         }
-        ModelInferenceRequestJsonMode::Strict => {
-            tracing::warn!(
-                "GCP Vertex Anthropic does not support Anthropic's structured outputs feature. \
-                The model will be asked to produce JSON but output is not guaranteed to comply with the schema. \
-                For strict JSON schema enforcement, use direct Anthropic."
-            );
-        }
-        ModelInferenceRequestJsonMode::Off => {}
+        ModelInferenceRequestJsonMode::Strict | ModelInferenceRequestJsonMode::Off => {}
     }
 }
 
@@ -1779,10 +2197,42 @@ mod tests {
         // Test that output_config has the effort value
         assert_eq!(
             request.output_config,
-            Some(GCPVertexAnthropicOutputConfig {
+            Some(AnthropicOutputConfig {
+                format: None,
                 effort: Some("low".to_string()),
             }),
             "reasoning_effort should set effort in output_config"
+        );
+    }
+
+    #[test]
+    fn test_gcp_vertex_anthropic_apply_inference_params_keeps_output_format() {
+        let inference_params = ChatCompletionInferenceParamsV2 {
+            reasoning_effort: Some("high".to_string()),
+            service_tier: None,
+            thinking_budget_tokens: None,
+            verbosity: None,
+        };
+        let schema = json!({"type": "object"});
+        let mut request = GCPVertexAnthropicRequestBody {
+            output_config: Some(AnthropicOutputConfig {
+                format: Some(AnthropicOutputFormat::JsonSchema {
+                    schema: schema.clone(),
+                }),
+                effort: None,
+            }),
+            ..Default::default()
+        };
+
+        apply_inference_params(&mut request, &inference_params).unwrap();
+
+        assert_eq!(
+            request.output_config,
+            Some(AnthropicOutputConfig {
+                format: Some(AnthropicOutputFormat::JsonSchema { schema }),
+                effort: Some("high".to_string()),
+            }),
+            "reasoning_effort should merge effort into an output_config that has a format"
         );
     }
 
@@ -1806,6 +2256,121 @@ mod tests {
             err.to_string()
                 .contains("Cannot specify both `reasoning_effort` and `thinking_budget_tokens`"),
             "error message should mention mutual exclusivity"
+        );
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use crate::inference::types::FinishReason;
+    use googletest::prelude::*;
+    use googletest_matchers::matches_json_literal;
+
+    const INFERENCE_ID: &str = "0196c6a2-4f0c-7c43-9d1b-6b2c1a0e8f11";
+
+    #[gtest]
+    fn test_batch_line_has_custom_id_and_no_stream() {
+        let request = GCPVertexAnthropicRequestBody {
+            anthropic_version: ANTHROPIC_API_VERSION,
+            max_tokens: 100,
+            stream: None,
+            ..Default::default()
+        };
+        let line = GCPVertexAnthropicBatchLine {
+            custom_id: Uuid::parse_str(INFERENCE_ID).expect("valid uuid"),
+            request,
+        };
+        let value = serde_json::to_value(&line).expect("batch line should serialize");
+        expect_that!(
+            value,
+            matches_json_literal!({
+                "custom_id": INFERENCE_ID,
+                "request": {
+                    "anthropic_version": "vertex-2023-10-16",
+                    "messages": [],
+                    "max_tokens": 100
+                }
+            }),
+            "batch line should carry the inference id and omit `stream`"
+        );
+    }
+
+    #[gtest]
+    fn test_batch_output_success_line() {
+        let raw = format!(
+            r#"{{"custom_id":"{INFERENCE_ID}","status":"","processed_time":"2026-11-30T17:39:42.566+00:00","response":{{"id":"msg_1","type":"message","role":"assistant","model":"claude","content":[{{"type":"text","text":"hello"}}],"stop_reason":"end_turn","usage":{{"input_tokens":10,"output_tokens":3,"cache_read_input_tokens":4}}}}}}"#
+        );
+        let line: GCPVertexAnthropicBatchResponseLine =
+            serde_json::from_str(&raw).expect("output line should parse");
+        let output = make_provider_batch_inference_output(line, "model", "provider")
+            .expect("successful row should convert");
+        expect_that!(
+            output.id,
+            eq(Uuid::parse_str(INFERENCE_ID).expect("valid uuid"))
+        );
+        expect_that!(
+            output.output,
+            elements_are![eq(&ContentBlockOutput::from("hello".to_string()))]
+        );
+        expect_that!(output.usage.input_tokens, some(eq(14)));
+        expect_that!(output.usage.output_tokens, some(eq(3)));
+        expect_that!(output.finish_reason, some(eq(FinishReason::Stop)));
+    }
+
+    #[gtest]
+    fn test_batch_output_failed_line_is_an_error() {
+        let raw = format!(
+            r#"{{"custom_id":"{INFERENCE_ID}","status":"Non-retriable Http error occurred. PERMISSION_DENIED","processed_time":"2026-11-30T17:39:42.566+00:00","response":{{}}}}"#
+        );
+        let line: GCPVertexAnthropicBatchResponseLine =
+            serde_json::from_str(&raw).expect("output line should parse");
+        let result = make_provider_batch_inference_output(line, "model", "provider");
+        expect_that!(
+            result
+                .expect_err("failed row should not convert")
+                .to_string(),
+            contains_substring("PERMISSION_DENIED")
+        );
+    }
+
+    #[gtest]
+    fn test_no_successful_row_reason() {
+        let failed = format!(
+            r#"{{"custom_id":"{INFERENCE_ID}","status":"PERMISSION_DENIED","response":{{}}}}"#
+        );
+        let succeeded =
+            format!(r#"{{"custom_id":"{INFERENCE_ID}","status":"","response":{{"id":"m"}}}}"#);
+        expect_that!(
+            no_successful_row_reason(failed.as_bytes()),
+            some(contains_substring("PERMISSION_DENIED")),
+            "a file of failed rows reports the first row's status"
+        );
+        expect_that!(
+            no_successful_row_reason(format!("{failed}\n{succeeded}").as_bytes()),
+            none(),
+            "one successful row is enough"
+        );
+        expect_that!(
+            no_successful_row_reason(b"not json"),
+            some(contains_substring("could be parsed")),
+            "unparseable rows are reported"
+        );
+    }
+
+    #[gtest]
+    fn test_batch_job_url() {
+        let config = BatchConfig::new(
+            "my-project",
+            "us-east5",
+            "gs://bucket/in/".to_string(),
+            "gs://bucket/out/".to_string(),
+        );
+        expect_that!(
+            config.job_url("projects/my-project/locations/us-east5/batchPredictionJobs/123"),
+            eq(
+                "https://us-east5-aiplatform.googleapis.com/v1/projects/my-project/locations/us-east5/batchPredictionJobs/123"
+            )
         );
     }
 }

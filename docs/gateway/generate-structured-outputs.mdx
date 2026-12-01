@@ -397,7 +397,7 @@ Unless you're using an [advanced variant type](/gateway/guides/inference-time-op
 
 For the direct Anthropic provider, `json_mode = "strict"` automatically uses Anthropic's structured outputs feature for guaranteed schema compliance.
 
-AWS Bedrock and GCP Vertex AI do not support Anthropic's structured outputs, so `json_mode = "strict"` falls back to prompt-based JSON mode. Use `json_mode = "tool"` for more reliable schema compliance on these providers.
+GCP Vertex AI supports Anthropic's structured outputs, so `json_mode = "strict"` enforces the output schema there. AWS Bedrock does not, so `json_mode = "strict"` falls back to prompt-based JSON mode; use `json_mode = "tool"` for more reliable schema compliance on Bedrock.
 
 <Warning>
 

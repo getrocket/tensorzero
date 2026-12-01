@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use tensorzero_stored_config::{
     StoredApiKeyDefaults, StoredFireworksProviderSFTConfig, StoredFireworksProviderTypeConfig,
     StoredGCPBatchConfigCloudStorage, StoredGCPBatchConfigType, StoredGCPCredentialDefaults,
-    StoredGCPCredentialProviderTypeConfig, StoredGCPProviderSFTConfig,
+    StoredGCPProviderSFTConfig, StoredGCPVertexAnthropicProviderTypeConfig,
     StoredGCPVertexGeminiProviderTypeConfig, StoredProviderTypesConfig,
     StoredSimpleProviderTypeConfig, StoredTogetherProviderSFTConfig,
     StoredTogetherProviderTypeConfig,
@@ -206,6 +206,7 @@ pub struct GCPVertexGeminiProviderTypeConfig {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GCPVertexAnthropicProviderTypeConfig {
+    pub batch: Option<GCPBatchConfigType>,
     pub defaults: Option<GCPDefaults>,
 }
 
@@ -653,9 +654,10 @@ impl From<StoredFireworksProviderSFTConfig> for FireworksSFTConfig {
 
 // --- GCP Vertex Anthropic ---
 
-impl From<StoredGCPCredentialProviderTypeConfig> for GCPVertexAnthropicProviderTypeConfig {
-    fn from(stored: StoredGCPCredentialProviderTypeConfig) -> Self {
+impl From<StoredGCPVertexAnthropicProviderTypeConfig> for GCPVertexAnthropicProviderTypeConfig {
+    fn from(stored: StoredGCPVertexAnthropicProviderTypeConfig) -> Self {
         Self {
+            batch: stored.batch.map(Into::into),
             defaults: resolve_stored_gcp_credential_defaults(
                 stored.defaults,
                 "gcp_vertex_anthropic",
@@ -788,7 +790,8 @@ impl From<&ProviderTypesConfig> for StoredProviderTypesConfig {
                 }
             }),
             gcp_vertex_anthropic: config.gcp_vertex_anthropic.as_ref().map(|c| {
-                StoredGCPCredentialProviderTypeConfig {
+                StoredGCPVertexAnthropicProviderTypeConfig {
+                    batch: c.batch.as_ref().map(StoredGCPBatchConfigType::from),
                     defaults: c
                         .defaults
                         .as_ref()
@@ -916,7 +919,12 @@ mod tests {
                 CredentialLocation::PathFromEnv("GCP_VERTEX_CREDENTIALS_PATH".to_string()),
             ),
         };
-        let stored = StoredGCPCredentialProviderTypeConfig {
+        let batch = GCPBatchConfigType::CloudStorage(GCPBatchConfigCloudStorage {
+            input_uri_prefix: "gs://bucket/anthropic/inputs/".to_string(),
+            output_uri_prefix: "gs://bucket/anthropic/outputs/".to_string(),
+        });
+        let stored = StoredGCPVertexAnthropicProviderTypeConfig {
+            batch: Some(StoredGCPBatchConfigType::from(&batch)),
             defaults: Some(StoredGCPCredentialDefaults::from(
                 &defaults.credential_location,
             )),
@@ -929,6 +937,11 @@ mod tests {
                 .expect("should have defaults")
                 .credential_location,
             eq(&defaults.credential_location)
+        );
+        expect_that!(
+            restored.batch,
+            some(eq(&batch)),
+            "batch config should survive the stored round trip"
         );
     }
 
@@ -1028,6 +1041,12 @@ mod tests {
                 }),
             }),
             gcp_vertex_anthropic: Some(GCPVertexAnthropicProviderTypeConfig {
+                batch: Some(GCPBatchConfigType::CloudStorage(
+                    GCPBatchConfigCloudStorage {
+                        input_uri_prefix: "gs://anthropic-bucket/input/".to_string(),
+                        output_uri_prefix: "gs://anthropic-bucket/output/".to_string(),
+                    },
+                )),
                 defaults: Some(GCPDefaults {
                     credential_location: path_single("GCP_VERTEX_ANTHROPIC_CREDS"),
                 }),

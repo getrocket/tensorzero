@@ -14,7 +14,7 @@ pub struct StoredProviderTypesConfig {
     pub deepseek: Option<StoredSimpleProviderTypeConfig>,
     pub fireworks: Option<StoredFireworksProviderTypeConfig>,
     pub gcp_vertex_gemini: Option<StoredGCPVertexGeminiProviderTypeConfig>,
-    pub gcp_vertex_anthropic: Option<StoredGCPCredentialProviderTypeConfig>,
+    pub gcp_vertex_anthropic: Option<StoredGCPVertexAnthropicProviderTypeConfig>,
     pub google_ai_studio_gemini: Option<StoredSimpleProviderTypeConfig>,
     pub groq: Option<StoredSimpleProviderTypeConfig>,
     pub hyperbolic: Option<StoredSimpleProviderTypeConfig>,
@@ -46,12 +46,6 @@ pub struct StoredApiKeyDefaults {
 
 #[serde_with::skip_serializing_none]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StoredGCPCredentialProviderTypeConfig {
-    pub defaults: Option<StoredGCPCredentialDefaults>,
-}
-
-#[serde_with::skip_serializing_none]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredGCPCredentialDefaults {
     pub credential_location: Option<StoredCredentialLocationWithFallback>,
 }
@@ -68,6 +62,15 @@ pub struct StoredFireworksProviderTypeConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredFireworksProviderSFTConfig {
     pub account_id: String,
+}
+
+// --- GCP Vertex Anthropic ---
+
+#[serde_with::skip_serializing_none]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredGCPVertexAnthropicProviderTypeConfig {
+    pub batch: Option<StoredGCPBatchConfigType>,
+    pub defaults: Option<StoredGCPCredentialDefaults>,
 }
 
 // --- GCP Vertex Gemini ---

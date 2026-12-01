@@ -50,7 +50,9 @@ export default function FunctionsTable({
   showInternalFunctions: boolean;
   onToggleShowInternalFunctions: (value: boolean) => void;
 }) {
-  const [sorting, setSorting] = useState<SortingState>([]);
+  const [sorting, setSorting] = useState<SortingState>([
+    { id: "function_name", desc: false },
+  ]);
   const [globalFilter, setGlobalFilter] = useState("");
 
   // Create a union of all function names from both data sources.

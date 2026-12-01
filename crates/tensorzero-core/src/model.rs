@@ -2341,12 +2341,31 @@ impl UninitializedProviderConfig {
                         provider_type_default_credentials,
                     )
                     .await?;
+                let batch_config = match &provider_types.gcp_vertex_anthropic {
+                    Some(crate::config::provider_types::GCPVertexAnthropicProviderTypeConfig {
+                        batch:
+                            Some(crate::config::provider_types::GCPBatchConfigType::CloudStorage(
+                                crate::config::provider_types::GCPBatchConfigCloudStorage {
+                                    input_uri_prefix,
+                                    output_uri_prefix,
+                                },
+                            )),
+                        ..
+                    }) => Some(crate::providers::gcp_vertex_gemini::BatchConfig::new(
+                        &project_id,
+                        &location,
+                        input_uri_prefix.clone(),
+                        output_uri_prefix.clone(),
+                    )),
+                    _ => None,
+                };
                 ProviderConfig::GCPVertexAnthropic(GCPVertexAnthropicProvider::new(
                     model_id,
                     location,
                     project_id,
                     credentials,
                     provider_tools,
+                    batch_config,
                 ))
             }
             UninitializedProviderConfig::GCPVertexGemini {

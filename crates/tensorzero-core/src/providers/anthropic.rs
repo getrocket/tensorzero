@@ -7,6 +7,7 @@ use reqwest_sse_stream::Event;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -18,10 +19,12 @@ use crate::endpoints::inference::InferenceCredentials;
 use crate::error::{
     DelayedError, DisplayOrDebugGateway, Error, ErrorDetails, warn_discarded_unknown_chunk,
 };
-use crate::http::{TensorZeroEventSource, TensorzeroHttpClient};
+use crate::http::{TensorZeroEventSource, TensorzeroHttpClient, TensorzeroResponseWrapper};
 use crate::inference::InferenceProvider;
-use crate::inference::types::batch::BatchRequestRow;
-use crate::inference::types::batch::PollBatchInferenceResponse;
+use crate::inference::types::batch::{
+    BatchRequestRow, BatchStatus, PollBatchInferenceResponse, ProviderBatchInferenceOutput,
+    ProviderBatchInferenceResponse,
+};
 use crate::inference::types::chat_completion_inference_params::{
     ChatCompletionInferenceParamsV2, ServiceTier, warn_inference_parameter_not_supported,
 };
@@ -50,7 +53,7 @@ use crate::tool::{ToolCall, ToolCallChunk, ToolChoice};
 use crate::utils::deprecation_warning;
 use uuid::Uuid;
 
-use super::helpers::convert_stream_error;
+use super::helpers::{JsonlBatchFileInfo, convert_stream_error, parse_jsonl_batch_file};
 use super::helpers::{peek_first_chunk, warn_cannot_forward_url_if_missing_mime_type};
 
 lazy_static! {
@@ -172,6 +175,22 @@ impl AnthropicProvider {
 
     fn messages_url(&self) -> Result<Url, Error> {
         get_messages_url(self.base_url())
+    }
+
+    fn batches_url(&self, batch_id: Option<&str>) -> Result<Url, Error> {
+        let path = match batch_id {
+            Some(batch_id) => format!("messages/batches/{batch_id}"),
+            None => "messages/batches".to_string(),
+        };
+        let mut url = self.base_url().clone();
+        if !url.path().ends_with('/') {
+            url.set_path(&format!("{}/", url.path()));
+        }
+        url.join(&path).map_err(|e| {
+            Error::new(ErrorDetails::InvalidBaseUrl {
+                message: e.to_string(),
+            })
+        })
     }
 }
 
@@ -442,27 +461,371 @@ impl InferenceProvider for AnthropicProvider {
 
     async fn start_batch_inference<'a>(
         &'a self,
-        _requests: &'a [ModelInferenceRequest<'_>],
-        _client: &'a TensorzeroHttpClient,
-        _dynamic_api_keys: &'a InferenceCredentials,
+        requests: &'a [ModelInferenceRequest<'_>],
+        http_client: &'a TensorzeroHttpClient,
+        dynamic_api_keys: &'a InferenceCredentials,
     ) -> Result<StartBatchProviderInferenceResponse, Error> {
-        Err(ErrorDetails::UnsupportedModelProviderForBatchInference {
-            provider_type: "Anthropic".to_string(),
+        let api_key = self
+            .credentials
+            .get_api_key(dynamic_api_keys)
+            .map_err(|e| e.log())?;
+
+        let mut items = Vec::with_capacity(requests.len());
+        let mut raw_requests = Vec::with_capacity(requests.len());
+        for request in requests {
+            let mut params =
+                AnthropicRequestBody::new(&self.model_name, request, &self.provider_tools).await?;
+            params.stream = None;
+            let item = AnthropicBatchRequestItem {
+                custom_id: request.inference_id,
+                params,
+            };
+            raw_requests.push(serde_json::to_string(&item).map_err(|e| {
+                Error::new(ErrorDetails::Serialization {
+                    message: format!(
+                        "Error serializing request: {}",
+                        DisplayOrDebugGateway::new(e)
+                    ),
+                })
+            })?);
+            items.push(item);
         }
-        .into())
+        // Rows in one batch share a variant, so they share `json_mode`.
+        let json_prefill = requests.first().is_some_and(needs_json_prefill);
+
+        let request_url = self.batches_url(None)?;
+        // The body repeats `raw_requests`, so only its size is recorded as the raw request.
+        let raw_request = format!("POST {request_url} with {} requests", items.len());
+        let res = http_client
+            .post(request_url.as_ref())
+            .header("anthropic-version", ANTHROPIC_API_VERSION)
+            .header("x-api-key", api_key.expose_secret())
+            .json(&AnthropicBatchRequest { requests: items })
+            .send()
+            .await
+            .map_err(|e| {
+                Error::new(ErrorDetails::InferenceClient {
+                    status_code: e.status(),
+                    message: format!("Error sending request: {}", DisplayOrDebugGateway::new(e)),
+                    provider_type: PROVIDER_TYPE.to_string(),
+                    api_type: ApiType::ChatCompletions,
+                    raw_request: Some(raw_request.clone()),
+                    raw_response: None,
+                })
+            })?;
+        let raw_response = read_batch_response(res, &raw_request).await?;
+        let batch = parse_batch_response(&raw_request, &raw_response)?;
+
+        let batch_params = AnthropicBatchParams {
+            batch_id: batch.id,
+            json_prefill,
+        };
+        Ok(StartBatchProviderInferenceResponse {
+            batch_id: Uuid::now_v7(),
+            batch_params: serde_json::to_value(batch_params).map_err(|e| {
+                Error::new(ErrorDetails::Serialization {
+                    message: format!(
+                        "Error serializing batch params: {}",
+                        DisplayOrDebugGateway::new(e)
+                    ),
+                })
+            })?,
+            raw_requests,
+            raw_request,
+            raw_response,
+            status: BatchStatus::Pending,
+            errors: Vec::new(),
+        })
     }
 
     async fn poll_batch_inference<'a>(
         &'a self,
-        _batch_request: &'a BatchRequestRow<'a>,
-        _http_client: &'a TensorzeroHttpClient,
-        _dynamic_api_keys: &'a InferenceCredentials,
+        batch_request: &'a BatchRequestRow<'a>,
+        http_client: &'a TensorzeroHttpClient,
+        dynamic_api_keys: &'a InferenceCredentials,
     ) -> Result<PollBatchInferenceResponse, Error> {
-        Err(ErrorDetails::UnsupportedModelProviderForBatchInference {
-            provider_type: PROVIDER_TYPE.to_string(),
+        let api_key = self
+            .credentials
+            .get_api_key(dynamic_api_keys)
+            .map_err(|e| e.log())?;
+        let batch_params: AnthropicBatchParams = serde_json::from_value(
+            batch_request.batch_params.clone().into_owned(),
+        )
+        .map_err(|e| {
+            Error::new(ErrorDetails::Serialization {
+                message: format!(
+                    "Error deserializing batch params: {}",
+                    DisplayOrDebugGateway::new(e)
+                ),
+            })
+        })?;
+
+        let request_url = self.batches_url(Some(&batch_params.batch_id))?;
+        let raw_request = request_url.to_string();
+        let res = http_client
+            .get(request_url.as_ref())
+            .header("anthropic-version", ANTHROPIC_API_VERSION)
+            .header("x-api-key", api_key.expose_secret())
+            .send()
+            .await
+            .map_err(|e| {
+                Error::new(ErrorDetails::InferenceClient {
+                    status_code: e.status(),
+                    message: format!("Error sending request: {}", DisplayOrDebugGateway::new(e)),
+                    provider_type: PROVIDER_TYPE.to_string(),
+                    api_type: ApiType::ChatCompletions,
+                    raw_request: Some(raw_request.clone()),
+                    raw_response: None,
+                })
+            })?;
+        let raw_response = read_batch_response(res, &raw_request).await?;
+        let batch = parse_batch_response(&raw_request, &raw_response)?;
+
+        if batch.processing_status != AnthropicBatchProcessingStatus::Ended {
+            return Ok(PollBatchInferenceResponse::Pending {
+                raw_request,
+                raw_response,
+            });
         }
-        .into())
+        if batch.request_counts.succeeded == 0 {
+            let AnthropicBatchRequestCounts {
+                errored,
+                canceled,
+                expired,
+                ..
+            } = batch.request_counts;
+            // Constructing the error logs it; the batch itself is stored as failed.
+            let _ = Error::new(ErrorDetails::InferenceServer {
+                message: format!(
+                    "Anthropic batch `{}` has no successful rows ({errored} errored, {canceled} canceled, {expired} expired); row errors are in {}",
+                    batch.id,
+                    batch.results_url.as_deref().unwrap_or("its results file")
+                ),
+                raw_request: Some(raw_request.clone()),
+                raw_response: Some(raw_response.clone()),
+                provider_type: PROVIDER_TYPE.to_string(),
+                api_type: ApiType::ChatCompletions,
+            });
+            return Ok(PollBatchInferenceResponse::Failed {
+                raw_request,
+                raw_response,
+            });
+        }
+        let Some(results_url) = batch.results_url else {
+            return Err(Error::new(ErrorDetails::InferenceServer {
+                message: "Anthropic batch ended without a `results_url`".to_string(),
+                raw_request: Some(raw_request),
+                raw_response: Some(raw_response),
+                provider_type: PROVIDER_TYPE.to_string(),
+                api_type: ApiType::ChatCompletions,
+            }));
+        };
+
+        let results = http_client
+            .get(&results_url)
+            .header("anthropic-version", ANTHROPIC_API_VERSION)
+            .header("x-api-key", api_key.expose_secret())
+            .send()
+            .await
+            .map_err(|e| {
+                Error::new(ErrorDetails::InferenceClient {
+                    status_code: e.status(),
+                    message: format!(
+                        "Error fetching batch results: {}",
+                        DisplayOrDebugGateway::new(e)
+                    ),
+                    provider_type: PROVIDER_TYPE.to_string(),
+                    api_type: ApiType::ChatCompletions,
+                    raw_request: Some(results_url.clone()),
+                    raw_response: None,
+                })
+            })?;
+        let results = read_batch_response(results, &results_url).await?;
+
+        let batch_response: ProviderBatchInferenceResponse =
+            parse_jsonl_batch_file::<AnthropicBatchResultLine, _>(
+                Ok::<_, std::convert::Infallible>(results.into()),
+                JsonlBatchFileInfo {
+                    provider_type: PROVIDER_TYPE.to_string(),
+                    raw_request,
+                    raw_response,
+                    file_id: results_url,
+                },
+                ApiType::ChatCompletions,
+                |line| {
+                    make_batch_output(
+                        line,
+                        batch_params.json_prefill,
+                        &batch_request.model_name,
+                        &batch_request.model_provider_name,
+                    )
+                },
+            )
+            .await?;
+        Ok(PollBatchInferenceResponse::Completed(batch_response))
     }
+}
+
+#[derive(Serialize)]
+struct AnthropicBatchRequest<'a> {
+    requests: Vec<AnthropicBatchRequestItem<'a>>,
+}
+
+#[derive(Serialize)]
+struct AnthropicBatchRequestItem<'a> {
+    custom_id: Uuid,
+    params: AnthropicRequestBody<'a>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct AnthropicBatchParams {
+    batch_id: String,
+    json_prefill: bool,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum AnthropicBatchProcessingStatus {
+    InProgress,
+    Canceling,
+    Ended,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicBatch {
+    id: String,
+    processing_status: AnthropicBatchProcessingStatus,
+    request_counts: AnthropicBatchRequestCounts,
+    results_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicBatchRequestCounts {
+    succeeded: u32,
+    errored: u32,
+    canceled: u32,
+    expired: u32,
+}
+
+/// One line of the batch results file. Only `succeeded` rows carry a `message`; `errored`,
+/// `canceled` and `expired` rows are dropped.
+#[derive(Deserialize)]
+struct AnthropicBatchResultLine {
+    custom_id: String,
+    result: AnthropicBatchResult,
+}
+
+#[derive(Deserialize)]
+struct AnthropicBatchResult {
+    r#type: String,
+    message: Option<Box<RawValue>>,
+    error: Option<Value>,
+}
+
+fn make_batch_output(
+    line: AnthropicBatchResultLine,
+    json_prefill: bool,
+    model_name: &str,
+    provider_name: &str,
+) -> Result<ProviderBatchInferenceOutput, Error> {
+    let AnthropicBatchResult {
+        r#type,
+        message,
+        error,
+    } = line.result;
+    let Some(message) = message.filter(|_| r#type == "succeeded") else {
+        return Err(Error::new(ErrorDetails::InferenceServer {
+            message: format!(
+                "Anthropic batch row `{}` has result `{}`: {}",
+                line.custom_id,
+                r#type,
+                error.map(|e| e.to_string()).unwrap_or_default()
+            ),
+            raw_request: None,
+            raw_response: None,
+            provider_type: PROVIDER_TYPE.to_string(),
+            api_type: ApiType::ChatCompletions,
+        }));
+    };
+    let id = Uuid::parse_str(&line.custom_id).map_err(|e| {
+        Error::new(ErrorDetails::InternalError {
+            message: format!("Invalid inference ID `{}`: {e}", line.custom_id),
+        })
+    })?;
+    let raw_response = message.get().to_string();
+    let response: AnthropicResponse = serde_json::from_str(&raw_response).map_err(|e| {
+        Error::new(ErrorDetails::InferenceServer {
+            message: format!("Error deserializing batch response: {e}"),
+            raw_request: None,
+            raw_response: Some(raw_response.clone()),
+            provider_type: PROVIDER_TYPE.to_string(),
+            api_type: ApiType::ChatCompletions,
+        })
+    })?;
+    let output = response
+        .content
+        .into_iter()
+        .map(|block| convert_to_output(model_name, provider_name, block))
+        .collect::<Result<Vec<_>, _>>()?;
+    let output = if json_prefill {
+        prefill_json_response(output)?
+    } else {
+        output
+    };
+    Ok(ProviderBatchInferenceOutput {
+        id,
+        output,
+        raw_response,
+        usage: response.usage.into_usage(),
+        finish_reason: response
+            .stop_reason
+            .map(AnthropicStopReason::into_finish_reason),
+    })
+}
+
+async fn read_batch_response(
+    res: TensorzeroResponseWrapper,
+    raw_request: &str,
+) -> Result<String, Error> {
+    let status = res.status();
+    let raw_response = res.text().await.map_err(|e| {
+        Error::new(ErrorDetails::InferenceServer {
+            message: format!(
+                "Error reading batch response: {}",
+                DisplayOrDebugGateway::new(e)
+            ),
+            raw_request: Some(raw_request.to_string()),
+            raw_response: None,
+            provider_type: PROVIDER_TYPE.to_string(),
+            api_type: ApiType::ChatCompletions,
+        })
+    })?;
+    if status.is_success() {
+        return Ok(raw_response);
+    }
+    match handle_anthropic_error(
+        status,
+        raw_request.to_string(),
+        raw_response,
+        ApiType::ChatCompletions,
+    ) {
+        Err(e) => Err(e),
+        Ok(_) => Err(Error::new(ErrorDetails::InternalError {
+            message: "`handle_anthropic_error` returned a response for an error status".to_string(),
+        })),
+    }
+}
+
+fn parse_batch_response(raw_request: &str, raw_response: &str) -> Result<AnthropicBatch, Error> {
+    serde_json::from_str(raw_response).map_err(|e| {
+        Error::new(ErrorDetails::InferenceServer {
+            message: format!("Error parsing JSON response: {e}: {raw_response}"),
+            raw_request: Some(raw_request.to_string()),
+            raw_response: Some(raw_response.to_string()),
+            provider_type: PROVIDER_TYPE.to_string(),
+            api_type: ApiType::ChatCompletions,
+        })
+    })
 }
 
 /// Maps events from Anthropic into the TensorZero format
@@ -907,9 +1270,9 @@ pub enum AnthropicOutputFormat {
 #[derive(Debug, PartialEq, Serialize)]
 pub struct AnthropicOutputConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
-    format: Option<AnthropicOutputFormat>,
+    pub(super) format: Option<AnthropicOutputFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
+    pub(super) effort: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -3970,5 +4333,143 @@ mod tests {
         // Verify only the allowed tool is included
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "get_temperature");
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use googletest::prelude::*;
+    use googletest_matchers::matches_json_literal;
+
+    const INFERENCE_ID: &str = "0196c6a2-4f0c-7c43-9d1b-6b2c1a0e8f11";
+
+    fn result_line(result: &str) -> AnthropicBatchResultLine {
+        serde_json::from_str(&format!(
+            r#"{{"custom_id":"{INFERENCE_ID}","result":{result}}}"#
+        ))
+        .expect("result line should parse")
+    }
+
+    const SUCCEEDED: &str = r#"{"type":"succeeded","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"\"a\": 1}"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":3,"cache_read_input_tokens":4}}}"#;
+
+    #[gtest]
+    fn test_batch_request_item_has_custom_id_and_no_stream() {
+        let item = AnthropicBatchRequestItem {
+            custom_id: Uuid::parse_str(INFERENCE_ID).expect("valid uuid"),
+            params: AnthropicRequestBody {
+                model: "claude-fable-5-2",
+                max_tokens: 100,
+                stream: None,
+                ..Default::default()
+            },
+        };
+        let value = serde_json::to_value(&item).expect("batch item should serialize");
+        expect_that!(
+            value,
+            matches_json_literal!({
+                "custom_id": INFERENCE_ID,
+                "params": {
+                    "model": "claude-fable-5-2",
+                    "messages": [],
+                    "max_tokens": 100
+                }
+            }),
+            "batch item should carry the inference id and omit `stream`"
+        );
+    }
+
+    #[gtest]
+    fn test_batch_output_succeeded_row() {
+        let output = make_batch_output(result_line(SUCCEEDED), false, "model", "provider")
+            .expect("succeeded row should convert");
+        expect_that!(
+            output.id,
+            eq(Uuid::parse_str(INFERENCE_ID).expect("valid uuid"))
+        );
+        expect_that!(
+            output.output,
+            elements_are![eq(&ContentBlockOutput::from("\"a\": 1}".to_string()))]
+        );
+        expect_that!(output.usage.input_tokens, some(eq(14)));
+        expect_that!(output.usage.output_tokens, some(eq(3)));
+        expect_that!(output.finish_reason, some(eq(FinishReason::Stop)));
+    }
+
+    #[gtest]
+    fn test_batch_output_restores_json_prefill() {
+        let output = make_batch_output(result_line(SUCCEEDED), true, "model", "provider")
+            .expect("succeeded row should convert");
+        expect_that!(
+            output.output,
+            elements_are![eq(&ContentBlockOutput::from("{\"a\": 1}".to_string()))],
+            "the prefilled opening brace should be added back"
+        );
+    }
+
+    #[gtest]
+    fn test_batch_output_errored_row_is_an_error() {
+        let line = result_line(
+            r#"{"type":"errored","error":{"type":"invalid_request_error","message":"bad schema"}}"#,
+        );
+        let result = make_batch_output(line, false, "model", "provider");
+        expect_that!(
+            result
+                .expect_err("errored row should not convert")
+                .to_string(),
+            contains_substring("bad schema")
+        );
+    }
+
+    #[gtest]
+    fn test_batch_output_expired_row_is_an_error() {
+        let result = make_batch_output(
+            result_line(r#"{"type":"expired"}"#),
+            false,
+            "model",
+            "provider",
+        );
+        expect_that!(
+            result
+                .expect_err("expired row should not convert")
+                .to_string(),
+            contains_substring("expired")
+        );
+    }
+
+    #[gtest]
+    fn test_batches_url() {
+        let provider = AnthropicProvider::new(
+            "claude-fable-5-2".to_string(),
+            None,
+            AnthropicCredentials::None,
+            vec![],
+        );
+        expect_that!(
+            provider.batches_url(None).expect("valid url").as_str(),
+            eq("https://api.anthropic.com/v1/messages/batches")
+        );
+        expect_that!(
+            provider
+                .batches_url(Some("msgbatch_123"))
+                .expect("valid url")
+                .as_str(),
+            eq("https://api.anthropic.com/v1/messages/batches/msgbatch_123")
+        );
+    }
+
+    #[gtest]
+    fn test_batch_status_parses() {
+        let batch = parse_batch_response(
+            "request",
+            r#"{"id":"msgbatch_123","type":"message_batch","processing_status":"in_progress","request_counts":{"processing":1,"succeeded":0,"errored":0,"canceled":0,"expired":0},"results_url":null}"#,
+        )
+        .expect("batch should parse");
+        expect_that!(batch.id, eq("msgbatch_123"));
+        expect_that!(
+            batch.processing_status,
+            eq(&AnthropicBatchProcessingStatus::InProgress)
+        );
+        expect_that!(batch.results_url, none());
     }
 }

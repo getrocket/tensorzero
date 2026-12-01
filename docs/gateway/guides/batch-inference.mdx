@@ -164,6 +164,9 @@ Each inference object is the same as the response from a regular inference reque
   - Inferences from completed batch inference jobs are shown in the UI alongside regular inferences.
 - **Experimentation**
   - The gateway samples the same variant for the entire batch.
+- **Failed rows**
+  - For Anthropic and GCP Vertex AI Anthropic, rows that the provider reports as failed (for example `errored`, `expired` or `canceled`) are left out of the results.
+    A batch with no successful rows is marked as failed.
 - **Python Client**
   - The TensorZero Python client doesn't natively support batch inference yet.
     You'll need to submit batch requests using HTTP requests, as shown above.
