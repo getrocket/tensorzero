@@ -105,9 +105,9 @@ pub struct GCPVertexGeminiProvider {
 #[derive(ts_rs::TS, Debug, Serialize)]
 #[ts(export)]
 pub struct BatchConfig {
-    input_uri_prefix: String,
-    output_uri_prefix: String,
-    batch_request_url: String,
+    pub(crate) input_uri_prefix: String,
+    pub(crate) output_uri_prefix: String,
+    pub(crate) batch_request_url: String,
 }
 
 impl BatchConfig {
@@ -137,20 +137,30 @@ impl BatchConfig {
             batch_request_url,
         }
     }
+
+    /// URL of a batch job, given the job `name` returned when it was created
+    /// (`projects/<project>/locations/<location>/batchPredictionJobs/<id>`).
+    pub(crate) fn job_url(&self, job_name: &str) -> String {
+        let api_base = self
+            .batch_request_url
+            .split_once("/v1/")
+            .map_or(self.batch_request_url.as_str(), |(base, _)| base);
+        format!("{api_base}/v1/{job_name}")
+    }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct GCPVertexGeminiBatchRequest {
-    display_name: String,
-    model: String,
-    input_config: GCPVertexGeminiBatchRequestInputConfig,
-    output_config: GCPVertexGeminiBatchRequestOutputConfig,
+pub(crate) struct GCPVertexGeminiBatchRequest {
+    pub(crate) display_name: String,
+    pub(crate) model: String,
+    pub(crate) input_config: GCPVertexGeminiBatchRequestInputConfig,
+    pub(crate) output_config: GCPVertexGeminiBatchRequestOutputConfig,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "predictionsFormat", rename_all = "camelCase")]
-enum GCPVertexGeminiBatchRequestOutputConfig {
+pub(crate) enum GCPVertexGeminiBatchRequestOutputConfig {
     #[serde(rename = "jsonl")]
     Jsonl {
         gcs_destination: GCPVertexGeminiGCSDestination,
@@ -158,13 +168,13 @@ enum GCPVertexGeminiBatchRequestOutputConfig {
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct GCPVertexGeminiGCSDestination {
-    output_uri_prefix: String,
+pub(crate) struct GCPVertexGeminiGCSDestination {
+    pub(crate) output_uri_prefix: String,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "instancesFormat", rename_all = "camelCase")]
-enum GCPVertexGeminiBatchRequestInputConfig {
+pub(crate) enum GCPVertexGeminiBatchRequestInputConfig {
     #[serde(rename = "jsonl")]
     Jsonl {
         gcs_source: GCPVertexGeminiGCSSource,
@@ -173,8 +183,8 @@ enum GCPVertexGeminiBatchRequestInputConfig {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct GCPVertexGeminiGCSSource {
-    uris: String,
+pub(crate) struct GCPVertexGeminiGCSSource {
+    pub(crate) uris: String,
 }
 
 pub static DEFAULT_CREDENTIALS: OnceLock<GCPVertexCredentials> = OnceLock::new();
@@ -182,13 +192,13 @@ pub static DEFAULT_CREDENTIALS: OnceLock<GCPVertexCredentials> = OnceLock::new()
 pub type GCPVertexGeminiFileURI = String;
 
 pub struct StoreAndPath {
-    store: Box<dyn ObjectStore>,
-    path: object_store::path::Path,
+    pub(crate) store: Box<dyn ObjectStore>,
+    pub(crate) path: object_store::path::Path,
 }
 
 /// Joins a Google Cloud Storage directory path (with an optional trailing slash) with a file name.
 /// This is used to support both "gs://bucket/path" and "gs://bucket/path/" formats in tensorzero.toml
-fn join_cloud_paths(dir: &str, file: &str) -> String {
+pub(crate) fn join_cloud_paths(dir: &str, file: &str) -> String {
     dir.strip_suffix("/").unwrap_or(dir).to_string() + "/" + file
 }
 
@@ -748,15 +758,15 @@ struct GCPVertexBatchLine<'a> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct GCPVertexBatchResponse {
-    name: String,
-    state: GCPVertexJobState,
-    output_info: Option<GCPVertexBatchResponseOutputInfo>,
+pub(crate) struct GCPVertexBatchResponse {
+    pub(crate) name: String,
+    pub(crate) state: GCPVertexJobState,
+    pub(crate) output_info: Option<GCPVertexBatchResponseOutputInfo>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum GCPVertexBatchResponseOutputInfo {
+pub(crate) enum GCPVertexBatchResponseOutputInfo {
     Gcs {
         #[serde(rename = "gcsOutputDirectory")]
         gcs_output_directory: String,
@@ -837,7 +847,7 @@ fn make_provider_batch_inference_output(
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
-enum GCPVertexJobState {
+pub(crate) enum GCPVertexJobState {
     #[serde(rename = "JOB_STATE_UNSPECIFIED")]
     Unspecified,
     #[serde(rename = "JOB_STATE_QUEUED")]
@@ -946,8 +956,8 @@ impl GCPVertexCredentials {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct GCPVertexBatchParams {
-    job_url_suffix: String,
+pub(crate) struct GCPVertexBatchParams {
+    pub(crate) job_url_suffix: String,
 }
 /// Auth
 ///

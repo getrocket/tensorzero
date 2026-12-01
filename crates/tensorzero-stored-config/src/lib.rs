@@ -91,7 +91,7 @@ pub use stored_provider_types_config::{
     STORED_PROVIDER_TYPES_CONFIG_SCHEMA_REVISION, StoredApiKeyDefaults,
     StoredFireworksProviderSFTConfig, StoredFireworksProviderTypeConfig,
     StoredGCPBatchConfigCloudStorage, StoredGCPBatchConfigType, StoredGCPCredentialDefaults,
-    StoredGCPCredentialProviderTypeConfig, StoredGCPProviderSFTConfig,
+    StoredGCPProviderSFTConfig, StoredGCPVertexAnthropicProviderTypeConfig,
     StoredGCPVertexGeminiProviderTypeConfig, StoredProviderTypesConfig,
     StoredSimpleProviderTypeConfig, StoredTogetherProviderSFTConfig,
     StoredTogetherProviderTypeConfig,

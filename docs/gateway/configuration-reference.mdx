@@ -2581,6 +2581,22 @@ Your Fireworks account ID, used for fine-tuning job management.
 
 <Accordion title="[provider_types.gcp_vertex_anthropic]">
 
+#### `batch`
+
+- **Type:** object
+- **Required:** no (default: `null`)
+
+The `batch` object configures [batch inference](/gateway/guides/batch-inference/) for GCP Vertex Anthropic models using Google Cloud Storage. It takes the same fields as [`provider_types.gcp_vertex_gemini.batch`](#batch). Batch inference requires a model configured with `model_id` (not a shorthand endpoint URL).
+
+```toml title="tensorzero.toml"
+[provider_types.gcp_vertex_anthropic.batch]
+storage_type = "cloud_storage"
+input_uri_prefix = "gs://my-bucket/anthropic/inputs/"
+output_uri_prefix = "gs://my-bucket/anthropic/outputs/"
+```
+
+Rows that Vertex reports as failed are left out of the batch results.
+
 ##### `defaults.credential_location`
 
 - **Type:** string or object
