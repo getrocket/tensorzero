@@ -788,6 +788,7 @@ impl Variant for ChatCompletionConfig {
                 &inference_requests,
                 &clients.http_client,
                 &clients.credentials,
+                &self.model,
             )
             .await?;
         Ok(StartBatchModelInferenceWithMetadata::new(

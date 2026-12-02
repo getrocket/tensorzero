@@ -971,6 +971,8 @@ impl InferenceProvider for DummyProvider {
         requests: &'a [ModelInferenceRequest<'_>],
         _client: &'a TensorzeroHttpClient,
         _dynamic_api_keys: &'a InferenceCredentials,
+        _model_provider: &'a ModelProviderRequestInfo,
+        _model_name: &'a str,
     ) -> Result<StartBatchProviderInferenceResponse, Error> {
         let file_id = Uuid::now_v7();
         let batch_id = Uuid::now_v7();

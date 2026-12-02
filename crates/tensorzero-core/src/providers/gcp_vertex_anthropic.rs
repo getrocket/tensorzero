@@ -13,7 +13,8 @@ use tensorzero_derive::TensorZeroDeserialize;
 use tokio::time::Instant;
 
 use super::helpers::{
-    inject_extra_request_data_and_send, inject_extra_request_data_and_send_eventsource,
+    inject_extra_request_data, inject_extra_request_data_and_send,
+    inject_extra_request_data_and_send_eventsource,
 };
 use crate::endpoints::inference::InferenceCredentials;
 use crate::error::{DisplayOrDebugGateway, Error, ErrorDetails};
@@ -372,6 +373,8 @@ impl InferenceProvider for GCPVertexAnthropicProvider {
         requests: &'a [ModelInferenceRequest<'_>],
         http_client: &'a TensorzeroHttpClient,
         dynamic_api_keys: &'a InferenceCredentials,
+        model_provider: &'a ModelProviderRequestInfo,
+        model_name: &'a str,
     ) -> Result<StartBatchProviderInferenceResponse, Error> {
         let Some(batch_config) = &self.batch_config else {
             return Err(ErrorDetails::Config {
@@ -394,6 +397,27 @@ impl InferenceProvider for GCPVertexAnthropicProvider {
                 GCPVertexAnthropicRequestBody::new(self.model_id(), request, &self.provider_tools)
                     .await?;
             body.stream = None;
+            let mut body = serde_json::to_value(body).map_err(|e| {
+                Error::new(ErrorDetails::Serialization {
+                    message: format!(
+                        "Error serializing GCP Vertex Anthropic request: {}",
+                        DisplayOrDebugGateway::new(e)
+                    ),
+                })
+            })?;
+            let extra_headers = inject_extra_request_data(
+                &request.extra_body,
+                &request.extra_headers,
+                model_provider,
+                model_name,
+                &mut body,
+            )?;
+            if !extra_headers.is_empty() {
+                return Err(ErrorDetails::InvalidRequest {
+                    message: "`extra_headers` are not supported for GCP Vertex Anthropic batch inference: rows are sent in a file".to_string(),
+                }
+                .into());
+            }
             let line = serde_json::to_string(&GCPVertexAnthropicBatchLine {
                 custom_id: request.inference_id,
                 request: body,
@@ -652,9 +676,9 @@ impl InferenceProvider for GCPVertexAnthropicProvider {
 
 /// One line of the JSONL input file for a Vertex Anthropic batch prediction job.
 #[derive(Serialize)]
-struct GCPVertexAnthropicBatchLine<'a> {
+struct GCPVertexAnthropicBatchLine {
     custom_id: Uuid,
-    request: GCPVertexAnthropicRequestBody<'a>,
+    request: serde_json::Value,
 }
 
 /// One line of the JSONL output file. A failed row has a non-empty `status` holding the error
@@ -2279,7 +2303,7 @@ mod batch_tests {
         };
         let line = GCPVertexAnthropicBatchLine {
             custom_id: Uuid::parse_str(INFERENCE_ID).expect("valid uuid"),
-            request,
+            request: serde_json::to_value(request).expect("request body should serialize"),
         };
         let value = serde_json::to_value(&line).expect("batch line should serialize");
         expect_that!(

@@ -45,7 +45,8 @@ use crate::inference::types::{
 use crate::model::Credential;
 use crate::model::{ModelProviderRequestInfo, ProviderInferenceRequest};
 use crate::providers::helpers::{
-    inject_extra_request_data_and_send, inject_extra_request_data_and_send_eventsource,
+    inject_extra_request_data, inject_extra_request_data_and_send,
+    inject_extra_request_data_and_send_eventsource,
 };
 use tensorzero_inference_types::{FunctionToolDef, ProviderToolCallConfig};
 
@@ -464,6 +465,8 @@ impl InferenceProvider for AnthropicProvider {
         requests: &'a [ModelInferenceRequest<'_>],
         http_client: &'a TensorzeroHttpClient,
         dynamic_api_keys: &'a InferenceCredentials,
+        model_provider: &'a ModelProviderRequestInfo,
+        model_name: &'a str,
     ) -> Result<StartBatchProviderInferenceResponse, Error> {
         let api_key = self
             .credentials
@@ -472,10 +475,29 @@ impl InferenceProvider for AnthropicProvider {
 
         let mut items = Vec::with_capacity(requests.len());
         let mut raw_requests = Vec::with_capacity(requests.len());
+        let mut extra_headers = None;
         for request in requests {
-            let mut params =
+            let mut body =
                 AnthropicRequestBody::new(&self.model_name, request, &self.provider_tools).await?;
-            params.stream = None;
+            body.stream = None;
+            let mut params = serde_json::to_value(body).map_err(|e| {
+                Error::new(ErrorDetails::Serialization {
+                    message: format!(
+                        "Error serializing Anthropic request: {}",
+                        DisplayOrDebugGateway::new(e)
+                    ),
+                })
+            })?;
+            let row_headers = inject_extra_request_data(
+                &request.extra_body,
+                &request.extra_headers,
+                model_provider,
+                model_name,
+                &mut params,
+            )?;
+            // Rows in one batch share a variant and model provider, so their extra headers are
+            // the same; they are sent on the batch request.
+            extra_headers.get_or_insert(row_headers);
             let item = AnthropicBatchRequestItem {
                 custom_id: request.inference_id,
                 params,
@@ -500,6 +522,7 @@ impl InferenceProvider for AnthropicProvider {
             .post(request_url.as_ref())
             .header("anthropic-version", ANTHROPIC_API_VERSION)
             .header("x-api-key", api_key.expose_secret())
+            .headers(extra_headers.unwrap_or_default())
             .json(&AnthropicBatchRequest { requests: items })
             .send()
             .await
@@ -667,14 +690,14 @@ impl InferenceProvider for AnthropicProvider {
 }
 
 #[derive(Serialize)]
-struct AnthropicBatchRequest<'a> {
-    requests: Vec<AnthropicBatchRequestItem<'a>>,
+struct AnthropicBatchRequest {
+    requests: Vec<AnthropicBatchRequestItem>,
 }
 
 #[derive(Serialize)]
-struct AnthropicBatchRequestItem<'a> {
+struct AnthropicBatchRequestItem {
     custom_id: Uuid,
-    params: AnthropicRequestBody<'a>,
+    params: Value,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -4357,12 +4380,13 @@ mod batch_tests {
     fn test_batch_request_item_has_custom_id_and_no_stream() {
         let item = AnthropicBatchRequestItem {
             custom_id: Uuid::parse_str(INFERENCE_ID).expect("valid uuid"),
-            params: AnthropicRequestBody {
+            params: serde_json::to_value(AnthropicRequestBody {
                 model: "claude-fable-5-2",
                 max_tokens: 100,
                 stream: None,
                 ..Default::default()
-            },
+            })
+            .expect("request body should serialize"),
         };
         let value = serde_json::to_value(&item).expect("batch item should serialize");
         expect_that!(

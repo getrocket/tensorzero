@@ -60,6 +60,8 @@ pub trait InferenceProvider {
         requests: &'a [ModelInferenceRequest],
         client: &'a TensorzeroHttpClient,
         dynamic_api_keys: &'a InferenceCredentials,
+        model_provider: &'a ModelProviderRequestInfo,
+        model_name: &'a str,
     ) -> impl Future<Output = Result<StartBatchProviderInferenceResponse, Error>> + Send + 'a;
 
     fn poll_batch_inference<'a>(

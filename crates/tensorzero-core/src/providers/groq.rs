@@ -328,6 +328,8 @@ impl InferenceProvider for GroqProvider {
         _requests: &'a [ModelInferenceRequest<'_>],
         _client: &'a TensorzeroHttpClient,
         _dynamic_api_keys: &'a InferenceCredentials,
+        _model_provider: &'a ModelProviderRequestInfo,
+        _model_name: &'a str,
     ) -> Result<StartBatchProviderInferenceResponse, Error> {
         Err(ErrorDetails::UnsupportedModelProviderForBatchInference {
             provider_type: PROVIDER_TYPE.to_string(),

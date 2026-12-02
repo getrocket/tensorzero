@@ -1215,6 +1215,7 @@ impl ModelConfig {
         requests: &'request [ModelInferenceRequest<'request>],
         client: &'request TensorzeroHttpClient,
         api_keys: &'request InferenceCredentials,
+        model_name: &'request str,
     ) -> Result<StartBatchModelInferenceResponse, Error> {
         let mut provider_errors: IndexMap<String, Error> = IndexMap::new();
         for provider_name in &self.routing {
@@ -1224,7 +1225,7 @@ impl ModelConfig {
                 })
             })?;
             let response = provider
-                .start_batch_inference(requests, client, api_keys)
+                .start_batch_inference(requests, client, api_keys, model_name)
                 .instrument(span!(
                     Level::INFO,
                     "start_batch_inference",
@@ -3277,107 +3278,109 @@ impl ModelProvider {
         requests: &'a [ModelInferenceRequest<'a>],
         client: &'a TensorzeroHttpClient,
         api_keys: &'a InferenceCredentials,
+        model_name: &'a str,
     ) -> Result<StartBatchProviderInferenceResponse, Error> {
+        let model_provider = ModelProviderRequestInfo::from(self);
         match &self.config {
             ProviderConfig::Anthropic(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::AWSBedrock(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::AWSSagemaker(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::Azure(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::Fireworks(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::GCPVertexAnthropic(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::GCPVertexGemini(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::GoogleAIStudioGemini(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::Groq(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::Hyperbolic(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::Mistral(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::OpenAI(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::OpenRouter(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::Together(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::SGLang(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::VLLM(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::XAI(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::DeepSeek(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             ProviderConfig::TGI(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
             #[cfg(any(test, feature = "e2e_tests"))]
             ProviderConfig::Dummy(provider) => {
                 provider
-                    .start_batch_inference(requests, client, api_keys)
+                    .start_batch_inference(requests, client, api_keys, &model_provider, model_name)
                     .await
             }
         }

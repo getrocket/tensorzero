@@ -1257,6 +1257,8 @@ impl InferenceProvider for GCPVertexGeminiProvider {
         requests: &'a [ModelInferenceRequest<'_>],
         http_client: &'a TensorzeroHttpClient,
         dynamic_api_keys: &'a InferenceCredentials,
+        _model_provider: &'a ModelProviderRequestInfo,
+        _model_name: &'a str,
     ) -> Result<StartBatchProviderInferenceResponse, Error> {
         let Some(model_id) = self.model_id.as_ref() else {
             return Err(ErrorDetails::InvalidProviderConfig {

@@ -728,6 +728,8 @@ impl InferenceProvider for OpenAIProvider {
         requests: &'a [ModelInferenceRequest<'_>],
         client: &'a TensorzeroHttpClient,
         dynamic_api_keys: &'a InferenceCredentials,
+        _model_provider: &'a ModelProviderRequestInfo,
+        _model_name: &'a str,
     ) -> Result<StartBatchProviderInferenceResponse, Error> {
         let api_type: ApiType = self.api_type.into();
         let api_key = self
