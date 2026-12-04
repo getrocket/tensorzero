@@ -1,12 +1,20 @@
 /// ClickHouse implementation of BatchInferenceQueries trait.
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
 use std::collections::HashMap;
+use tokio::try_join;
 use uuid::Uuid;
 
-use crate::db::batch_inference::{BatchInferenceQueries, CompletedBatchInferenceRow};
-use crate::db::clickhouse::{ClickHouseConnectionInfo, TableName};
+use crate::db::batch_inference::{
+    BatchInferenceQueries, BatchInferenceStatusFilter, BatchInferenceWrittenRow,
+    BatchRequestDetail, BatchRequestHistoryRow, BatchRequestSummaryRow, CompletedBatchInferenceRow,
+    ListBatchRequestsParams, build_batch_request_detail,
+};
+use crate::db::clickhouse::{ClickHouseConnectionInfo, TableName, parse_json_rows};
+use crate::db::inferences::{DEFAULT_INFERENCE_QUERY_LIMIT, PaginationParams};
 use crate::error::{Error, ErrorDetails};
-use crate::inference::types::batch::{BatchModelInferenceRow, BatchRequestRow};
+use crate::inference::types::batch::{BatchModelInferenceRow, BatchRequestRow, BatchStatus};
 
 const BATCH_MODEL_INFERENCE_ID_CHUNK_SIZE: usize = 1000;
 
@@ -334,6 +342,80 @@ impl BatchInferenceQueries for ClickHouseConnectionInfo {
             .collect()
     }
 
+    async fn list_batch_requests(
+        &self,
+        params: &ListBatchRequestsParams,
+    ) -> Result<Vec<BatchRequestSummaryRow>, Error> {
+        let (sql, query_params) = generate_list_batch_requests_sql(params);
+        let query_params_refs: HashMap<&str, &str> = query_params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let response = self.run_query_synchronous(sql, &query_params_refs).await?;
+        let mut aggregates: Vec<BatchRequestAggregateRow> = parse_json_rows(&response.response)?;
+        if aggregates.is_empty() {
+            return Ok(vec![]);
+        }
+        // Queried in ascending order to get the rows after the cursor; return newest first.
+        if matches!(params.pagination, Some(PaginationParams::After { .. })) {
+            aggregates.reverse();
+        }
+
+        let batch_ids: Vec<Uuid> = aggregates.iter().map(|row| row.batch_id).collect();
+        let (mut inference_counts, mut evaluation_run_ids, mut latest_raw_responses) = try_join!(
+            self.get_batch_inference_counts(&batch_ids),
+            self.get_batch_evaluation_run_ids(&batch_ids),
+            self.get_latest_batch_raw_responses(&batch_ids)
+        )?;
+
+        Ok(aggregates
+            .into_iter()
+            .map(|row| {
+                let batch_id = row.batch_id;
+                BatchRequestSummaryRow {
+                    batch_id,
+                    function_name: row.function_name,
+                    variant_name: row.variant_name,
+                    model_name: row.model_name,
+                    model_provider_name: row.model_provider_name,
+                    status: row.latest_status,
+                    created_at: row.created_at,
+                    last_updated_at: row.last_updated_at,
+                    poll_count: row.poll_count,
+                    inference_count: inference_counts.remove(&batch_id).unwrap_or(0),
+                    evaluation_run_id: evaluation_run_ids.remove(&batch_id),
+                    latest_raw_response: latest_raw_responses.remove(&batch_id),
+                }
+            })
+            .collect())
+    }
+
+    async fn get_batch_request_detail(
+        &self,
+        batch_id: Uuid,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Option<BatchRequestDetail>, Error> {
+        let Some(latest) = self.get_batch_request(batch_id, None).await? else {
+            return Ok(None);
+        };
+        let batch_ids = [batch_id];
+        let (history, inferences, mut inference_counts, mut evaluation_run_ids) = try_join!(
+            self.get_batch_request_history(batch_id),
+            self.get_batch_inferences_page(batch_id, limit, offset),
+            self.get_batch_inference_counts(&batch_ids),
+            self.get_batch_evaluation_run_ids(&batch_ids)
+        )?;
+        build_batch_request_detail(
+            latest,
+            history,
+            inference_counts.remove(&batch_id).unwrap_or(0),
+            evaluation_run_ids.remove(&batch_id),
+            inferences,
+        )
+        .map(Some)
+    }
+
     // ===== Write methods =====
 
     async fn write_batch_request(&self, row: &BatchRequestRow<'_>) -> Result<(), Error> {
@@ -346,6 +428,264 @@ impl BatchInferenceQueries for ClickHouseConnectionInfo {
     ) -> Result<(), Error> {
         self.write_batched(rows, TableName::BatchModelInference)
             .await
+    }
+}
+
+/// One batch aggregated over its `BatchRequest` rows, before the per-page lookups.
+#[derive(Debug, Deserialize)]
+struct BatchRequestAggregateRow {
+    batch_id: Uuid,
+    function_name: String,
+    variant_name: String,
+    model_name: String,
+    model_provider_name: String,
+    latest_status: BatchStatus,
+    created_at: DateTime<Utc>,
+    last_updated_at: DateTime<Utc>,
+    poll_count: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchInferenceCountRow {
+    batch_id: Uuid,
+    inference_count: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchEvaluationRunIdRow {
+    batch_id: Uuid,
+    evaluation_run_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+struct LatestBatchRawResponseRow {
+    batch_id: Uuid,
+    latest_raw_response: String,
+}
+
+/// Formats ids as a ClickHouse `Array(UUID)` parameter value.
+fn uuid_array_param(ids: &[Uuid]) -> String {
+    format!(
+        "[{}]",
+        ids.iter()
+            .map(|id| format!("'{id}'"))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+/// Generates the SQL and parameters that aggregate `BatchRequest` rows into one row per batch.
+fn generate_list_batch_requests_sql(
+    params: &ListBatchRequestsParams,
+) -> (String, HashMap<String, String>) {
+    let limit = if params.limit == 0 {
+        DEFAULT_INFERENCE_QUERY_LIMIT
+    } else {
+        params.limit
+    };
+
+    let mut where_clauses: Vec<&str> = Vec::new();
+    let mut query_params: HashMap<String, String> = HashMap::new();
+
+    let order_direction = match &params.pagination {
+        Some(PaginationParams::Before { id }) => {
+            query_params.insert("cursor_id".to_string(), id.to_string());
+            where_clauses.push("toUInt128(batch_id) < toUInt128({cursor_id:UUID})");
+            "DESC"
+        }
+        Some(PaginationParams::After { id }) => {
+            query_params.insert("cursor_id".to_string(), id.to_string());
+            where_clauses.push("toUInt128(batch_id) > toUInt128({cursor_id:UUID})");
+            "ASC"
+        }
+        None => "DESC",
+    };
+
+    if let Some(function_name) = &params.function_name {
+        query_params.insert("function_name".to_string(), function_name.clone());
+        where_clauses.push("function_name = {function_name:String}");
+    }
+    if let Some(variant_name) = &params.variant_name {
+        query_params.insert("variant_name".to_string(), variant_name.clone());
+        where_clauses.push("variant_name = {variant_name:String}");
+    }
+    if let Some(model_name) = &params.model_name {
+        query_params.insert("model_name".to_string(), model_name.clone());
+        where_clauses.push("model_name = {model_name:String}");
+    }
+    query_params.insert("limit".to_string(), limit.to_string());
+
+    let where_clause = if where_clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", where_clauses.join(" AND "))
+    };
+
+    let having_clause = match params.status {
+        BatchInferenceStatusFilter::All => "",
+        BatchInferenceStatusFilter::Active => {
+            "HAVING latest_status = 'collecting' OR (latest_status = 'pending' AND max(UUIDv7ToDateTime(id, 'UTC')) >= now() - INTERVAL 1 HOUR)"
+        }
+        BatchInferenceStatusFilter::Stale => {
+            "HAVING latest_status = 'pending' AND max(UUIDv7ToDateTime(id, 'UTC')) < now() - INTERVAL 1 HOUR"
+        }
+        BatchInferenceStatusFilter::Completed => "HAVING latest_status = 'completed'",
+        BatchInferenceStatusFilter::Failed => "HAVING latest_status = 'failed'",
+    };
+
+    let query = format!(
+        r"
+        SELECT
+            batch_id,
+            function_name,
+            variant_name,
+            model_name,
+            model_provider_name,
+            argMax(status, toUInt128(id)) AS latest_status,
+            formatDateTime(min(UUIDv7ToDateTime(id, 'UTC')), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS created_at,
+            formatDateTime(max(UUIDv7ToDateTime(id, 'UTC')), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS last_updated_at,
+            toUInt32(count() - 1) AS poll_count
+        FROM BatchRequest
+        {where_clause}
+        GROUP BY batch_id, function_name, variant_name, model_name, model_provider_name
+        {having_clause}
+        ORDER BY toUInt128(batch_id) {order_direction}
+        LIMIT {{limit:UInt64}}
+        FORMAT JSONEachRow
+        "
+    );
+
+    (query, query_params)
+}
+
+const BATCH_INFERENCE_COUNTS_SQL: &str = r"
+    SELECT batch_id, toUInt32(count()) AS inference_count
+    FROM BatchModelInference
+    WHERE batch_id IN ({batch_ids:Array(UUID)})
+    GROUP BY batch_id
+    FORMAT JSONEachRow
+";
+
+const BATCH_EVALUATION_RUN_IDS_SQL: &str = r"
+    SELECT batch_id, evaluation_run_id
+    FROM BatchEvaluationRun FINAL
+    WHERE batch_id IN ({batch_ids:Array(UUID)})
+    FORMAT JSONEachRow
+";
+
+const LATEST_BATCH_RAW_RESPONSES_SQL: &str = r"
+    SELECT batch_id, argMax(raw_response, toUInt128(id)) AS latest_raw_response
+    FROM BatchRequest
+    WHERE batch_id IN ({batch_ids:Array(UUID)})
+    GROUP BY batch_id
+    FORMAT JSONEachRow
+";
+
+const BATCH_REQUEST_HISTORY_SQL: &str = r"
+    SELECT id, status
+    FROM BatchRequest
+    WHERE batch_id = {batch_id:UUID}
+    ORDER BY toUInt128(id) DESC
+    FORMAT JSONEachRow
+";
+
+const BATCH_INFERENCES_PAGE_SQL: &str = r"
+    SELECT
+        inference_id,
+        episode_id,
+        toBool(toUInt128(inference_id) IN (
+            SELECT id_uint FROM InferenceById
+            WHERE id_uint IN (
+                SELECT toUInt128(inference_id) FROM BatchModelInference
+                WHERE batch_id = {batch_id:UUID}
+            )
+        )) AS written
+    FROM BatchModelInference
+    WHERE batch_id = {batch_id:UUID}
+    ORDER BY toUInt128(inference_id)
+    LIMIT {limit:UInt32} OFFSET {offset:UInt32}
+    FORMAT JSONEachRow
+";
+
+impl ClickHouseConnectionInfo {
+    async fn get_batch_inference_counts(
+        &self,
+        batch_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, u32>, Error> {
+        let batch_ids = uuid_array_param(batch_ids);
+        let params = HashMap::from([("batch_ids", batch_ids.as_str())]);
+        let response = self
+            .run_query_synchronous(BATCH_INFERENCE_COUNTS_SQL.to_string(), &params)
+            .await?;
+        let rows: Vec<BatchInferenceCountRow> = parse_json_rows(&response.response)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.batch_id, row.inference_count))
+            .collect())
+    }
+
+    async fn get_batch_evaluation_run_ids(
+        &self,
+        batch_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Uuid>, Error> {
+        let batch_ids = uuid_array_param(batch_ids);
+        let params = HashMap::from([("batch_ids", batch_ids.as_str())]);
+        let response = self
+            .run_query_synchronous(BATCH_EVALUATION_RUN_IDS_SQL.to_string(), &params)
+            .await?;
+        let rows: Vec<BatchEvaluationRunIdRow> = parse_json_rows(&response.response)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.batch_id, row.evaluation_run_id))
+            .collect())
+    }
+
+    async fn get_latest_batch_raw_responses(
+        &self,
+        batch_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, String>, Error> {
+        let batch_ids = uuid_array_param(batch_ids);
+        let params = HashMap::from([("batch_ids", batch_ids.as_str())]);
+        let response = self
+            .run_query_synchronous(LATEST_BATCH_RAW_RESPONSES_SQL.to_string(), &params)
+            .await?;
+        let rows: Vec<LatestBatchRawResponseRow> = parse_json_rows(&response.response)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.batch_id, row.latest_raw_response))
+            .collect())
+    }
+
+    async fn get_batch_request_history(
+        &self,
+        batch_id: Uuid,
+    ) -> Result<Vec<BatchRequestHistoryRow>, Error> {
+        let batch_id = batch_id.to_string();
+        let params = HashMap::from([("batch_id", batch_id.as_str())]);
+        let response = self
+            .run_query_synchronous(BATCH_REQUEST_HISTORY_SQL.to_string(), &params)
+            .await?;
+        parse_json_rows(&response.response)
+    }
+
+    async fn get_batch_inferences_page(
+        &self,
+        batch_id: Uuid,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<BatchInferenceWrittenRow>, Error> {
+        let batch_id = batch_id.to_string();
+        let limit = limit.to_string();
+        let offset = offset.to_string();
+        let params = HashMap::from([
+            ("batch_id", batch_id.as_str()),
+            ("limit", limit.as_str()),
+            ("offset", offset.as_str()),
+        ]);
+        let response = self
+            .run_query_synchronous(BATCH_INFERENCES_PAGE_SQL.to_string(), &params)
+            .await?;
+        parse_json_rows(&response.response)
     }
 }
 
@@ -806,5 +1146,140 @@ mod tests {
             .unwrap();
 
         assert!(result.is_empty(), "should return empty vec for no results");
+    }
+}
+
+#[cfg(test)]
+mod list_batch_requests_sql_tests {
+    use googletest::prelude::*;
+    use uuid::Uuid;
+
+    use super::generate_list_batch_requests_sql;
+    use crate::db::batch_inference::{BatchInferenceStatusFilter, ListBatchRequestsParams};
+    use crate::db::clickhouse::query_builder::test_util::{
+        assert_query_contains, assert_query_does_not_contain,
+    };
+    use crate::db::inferences::PaginationParams;
+
+    #[gtest]
+    fn no_filters_groups_by_batch_newest_first() {
+        let (sql, params) = generate_list_batch_requests_sql(&ListBatchRequestsParams {
+            limit: 50,
+            ..Default::default()
+        });
+        assert_query_contains(
+            &sql,
+            r"
+            SELECT
+                batch_id,
+                function_name,
+                variant_name,
+                model_name,
+                model_provider_name,
+                argMax(status, toUInt128(id)) AS latest_status,
+                formatDateTime(min(UUIDv7ToDateTime(id, 'UTC')), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS created_at,
+                formatDateTime(max(UUIDv7ToDateTime(id, 'UTC')), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS last_updated_at,
+                toUInt32(count() - 1) AS poll_count
+            FROM BatchRequest
+            GROUP BY batch_id, function_name, variant_name, model_name, model_provider_name
+            ORDER BY toUInt128(batch_id) DESC
+            LIMIT {limit:UInt64}
+            ",
+        );
+        assert_query_does_not_contain(&sql, "WHERE");
+        assert_query_does_not_contain(&sql, "HAVING");
+        assert_query_does_not_contain(&sql, "raw_response");
+        expect_that!(params.get("limit"), some(eq("50")));
+        expect_that!(params.len(), eq(1));
+    }
+
+    #[gtest]
+    fn filters_go_in_where() {
+        let (sql, params) = generate_list_batch_requests_sql(&ListBatchRequestsParams {
+            limit: 20,
+            function_name: Some("my_function".to_string()),
+            variant_name: Some("my_variant".to_string()),
+            model_name: Some("my_model".to_string()),
+            ..Default::default()
+        });
+        assert_query_contains(
+            &sql,
+            "FROM BatchRequest
+            WHERE function_name = {function_name:String}
+            AND variant_name = {variant_name:String}
+            AND model_name = {model_name:String}
+            GROUP BY",
+        );
+        assert_query_does_not_contain(&sql, "HAVING");
+        expect_that!(params.get("function_name"), some(eq("my_function")));
+        expect_that!(params.get("variant_name"), some(eq("my_variant")));
+        expect_that!(params.get("model_name"), some(eq("my_model")));
+    }
+
+    #[gtest]
+    fn status_filters_go_in_having() {
+        let having = |status| {
+            generate_list_batch_requests_sql(&ListBatchRequestsParams {
+                limit: 20,
+                function_name: Some("my_function".to_string()),
+                status,
+                ..Default::default()
+            })
+            .0
+        };
+
+        let sql = having(BatchInferenceStatusFilter::Active);
+        assert_query_contains(
+            &sql,
+            "GROUP BY batch_id, function_name, variant_name, model_name, model_provider_name
+            HAVING latest_status = 'collecting' OR (latest_status = 'pending' AND max(UUIDv7ToDateTime(id, 'UTC')) >= now() - INTERVAL 1 HOUR)
+            ORDER BY",
+        );
+        let sql = having(BatchInferenceStatusFilter::Stale);
+        assert_query_contains(
+            &sql,
+            "HAVING latest_status = 'pending' AND max(UUIDv7ToDateTime(id, 'UTC')) < now() - INTERVAL 1 HOUR
+            ORDER BY",
+        );
+        let sql = having(BatchInferenceStatusFilter::Completed);
+        assert_query_contains(&sql, "HAVING latest_status = 'completed' ORDER BY");
+        let sql = having(BatchInferenceStatusFilter::Failed);
+        assert_query_contains(&sql, "HAVING latest_status = 'failed' ORDER BY");
+        let sql = having(BatchInferenceStatusFilter::All);
+        assert_query_does_not_contain(&sql, "HAVING");
+    }
+
+    #[gtest]
+    fn before_cursor_sorts_descending() {
+        let cursor = Uuid::now_v7();
+        let (sql, params) = generate_list_batch_requests_sql(&ListBatchRequestsParams {
+            pagination: Some(PaginationParams::Before { id: cursor }),
+            limit: 20,
+            model_name: Some("my_model".to_string()),
+            ..Default::default()
+        });
+        assert_query_contains(
+            &sql,
+            "WHERE toUInt128(batch_id) < toUInt128({cursor_id:UUID})
+            AND model_name = {model_name:String}",
+        );
+        assert_query_contains(&sql, "ORDER BY toUInt128(batch_id) DESC");
+        expect_that!(params.get("cursor_id"), some(eq(&cursor.to_string())));
+    }
+
+    #[gtest]
+    fn after_cursor_sorts_ascending() {
+        let cursor = Uuid::now_v7();
+        let (sql, params) = generate_list_batch_requests_sql(&ListBatchRequestsParams {
+            pagination: Some(PaginationParams::After { id: cursor }),
+            limit: 20,
+            ..Default::default()
+        });
+        assert_query_contains(
+            &sql,
+            "WHERE toUInt128(batch_id) > toUInt128({cursor_id:UUID})",
+        );
+        assert_query_contains(&sql, "ORDER BY toUInt128(batch_id) ASC");
+        expect_that!(params.get("cursor_id"), some(eq(&cursor.to_string())));
     }
 }

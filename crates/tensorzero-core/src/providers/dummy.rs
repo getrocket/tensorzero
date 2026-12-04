@@ -13,6 +13,7 @@ use tracing_futures::Instrument;
 use uuid::Uuid;
 
 use crate::inference::InferenceProvider;
+use crate::inference::types::batch::CollectBatchInferenceResponse;
 
 use crate::embeddings::{
     Embedding, EmbeddingProvider, EmbeddingProviderRequestInfo, EmbeddingProviderResponse,
@@ -997,6 +998,20 @@ impl InferenceProvider for DummyProvider {
     ) -> Result<PollBatchInferenceResponse, Error> {
         Err(ErrorDetails::UnsupportedModelProviderForBatchInference {
             provider_type: "Dummy".to_string(),
+        }
+        .into())
+    }
+
+    async fn collect_batch_inference<'a>(
+        &'a self,
+        _batch_request: &'a BatchRequestRow<'a>,
+        _raw_request: String,
+        _raw_response: String,
+        _http_client: &'a TensorzeroHttpClient,
+        _dynamic_api_keys: &'a InferenceCredentials,
+    ) -> Result<CollectBatchInferenceResponse, Error> {
+        Err(ErrorDetails::UnsupportedModelProviderForBatchInference {
+            provider_type: PROVIDER_TYPE.to_string(),
         }
         .into())
     }

@@ -13,9 +13,9 @@ use uuid::Uuid;
 
 use crate::credentials::{ModelProviderRequestInfo, ProviderInferenceRequest};
 use crate::{
-    BatchRequestRow, Latency, ModelInferenceRequest, PeekableProviderInferenceResponseStream,
-    PollBatchInferenceResponse, ProviderInferenceResponse, ProviderInferenceResponseStreamInner,
-    StartBatchProviderInferenceResponse,
+    BatchRequestRow, CollectBatchInferenceResponse, Latency, ModelInferenceRequest,
+    PeekableProviderInferenceResponseStream, PollBatchInferenceResponse, ProviderInferenceResponse,
+    ProviderInferenceResponseStreamInner, StartBatchProviderInferenceResponse,
 };
 
 /// A helper type for preserving custom errors when working with `reqwest_sse_stream`.
@@ -70,6 +70,18 @@ pub trait InferenceProvider {
         http_client: &'a TensorzeroHttpClient,
         dynamic_api_keys: &'a InferenceCredentials,
     ) -> impl Future<Output = Result<PollBatchInferenceResponse, Error>> + Send + 'a;
+
+    /// Downloads the results of a batch that `poll_batch_inference` reported as `Ready`.
+    /// `raw_request` and `raw_response` are the ones `Ready` carried; the output location is
+    /// parsed from `raw_response`.
+    fn collect_batch_inference<'a>(
+        &'a self,
+        batch_request: &'a BatchRequestRow<'a>,
+        raw_request: String,
+        raw_response: String,
+        http_client: &'a TensorzeroHttpClient,
+        dynamic_api_keys: &'a InferenceCredentials,
+    ) -> impl Future<Output = Result<CollectBatchInferenceResponse, Error>> + Send + 'a;
 }
 
 /// A trait implemented for providers which can be 'wrapped' by another provider.

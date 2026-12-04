@@ -184,6 +184,10 @@ export default [
         "routes/observability/episodes/$episode_id/route.tsx",
       ),
     ]),
+    route("batches", "routes/observability/batches/layout.tsx", [
+      index("routes/observability/batches/route.tsx"),
+      route(":batch_id", "routes/observability/batches/$batch_id/route.tsx"),
+    ]),
 
     route("models", "routes/observability/models/route.tsx"),
   ]),

@@ -9,10 +9,16 @@ use sqlx::Row;
 use sqlx::types::Json;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use tokio::try_join;
 use uuid::Uuid;
 
 use crate::config::snapshot::SnapshotHash;
-use crate::db::batch_inference::{BatchInferenceQueries, CompletedBatchInferenceRow};
+use crate::db::batch_inference::{
+    BatchInferenceQueries, BatchInferenceStatusFilter, BatchInferenceWrittenRow,
+    BatchRequestDetail, BatchRequestHistoryRow, BatchRequestSummaryRow, CompletedBatchInferenceRow,
+    ListBatchRequestsParams, build_batch_request_detail,
+};
+use crate::db::inferences::{DEFAULT_INFERENCE_QUERY_LIMIT, PaginationParams};
 use crate::db::query_helpers::uuid_to_datetime;
 use crate::error::{Error, ErrorDetails};
 use crate::inference::types::batch::{BatchModelInferenceRow, BatchRequestRow, BatchStatus};
@@ -153,6 +159,68 @@ impl BatchInferenceQueries for PostgresConnectionInfo {
         Ok(rows)
     }
 
+    async fn list_batch_requests(
+        &self,
+        params: &ListBatchRequestsParams,
+    ) -> Result<Vec<BatchRequestSummaryRow>, Error> {
+        let pool = self.get_pool_result().map_err(|e| e.log())?;
+
+        let mut qb = build_list_batch_requests_query(params);
+        let mut rows: Vec<BatchRequestSummaryRow> =
+            qb.build_query_as().fetch_all(pool).await.map_err(|e| {
+                Error::new(ErrorDetails::PostgresQuery {
+                    message: format!("Failed to list batch requests: {e}"),
+                })
+            })?;
+
+        // Queried in ascending order to get the rows after the cursor; return newest first.
+        if matches!(params.pagination, Some(PaginationParams::After { .. })) {
+            rows.reverse();
+        }
+
+        Ok(rows)
+    }
+
+    async fn get_batch_request_detail(
+        &self,
+        batch_id: Uuid,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Option<BatchRequestDetail>, Error> {
+        let pool = self.get_pool_result().map_err(|e| e.log())?;
+
+        let Some(latest) = self.get_batch_request(batch_id, None).await? else {
+            return Ok(None);
+        };
+
+        let history_query = sqlx::query_as::<_, BatchRequestHistoryRow>(BATCH_REQUEST_HISTORY_SQL)
+            .bind(batch_id)
+            .fetch_all(pool);
+        let inferences_query =
+            sqlx::query_as::<_, BatchInferenceWrittenRow>(BATCH_INFERENCES_PAGE_SQL)
+                .bind(batch_id)
+                .bind(i64::from(limit))
+                .bind(i64::from(offset))
+                .fetch_all(pool);
+        let inference_count_query = sqlx::query_scalar::<_, i64>(BATCH_INFERENCE_COUNT_SQL)
+            .bind(batch_id)
+            .fetch_one(pool);
+        let (history, inferences, inference_count) =
+            try_join!(history_query, inferences_query, inference_count_query).map_err(|e| {
+                Error::new(ErrorDetails::PostgresQuery {
+                    message: format!("Failed to get batch request detail: {e}"),
+                })
+            })?;
+        let inference_count = u32::try_from(inference_count).map_err(|e| {
+            Error::new(ErrorDetails::PostgresQuery {
+                message: format!("Batch inference count does not fit in u32: {e}"),
+            })
+        })?;
+
+        // Batch evaluation runs are only stored in ClickHouse.
+        build_batch_request_detail(latest, history, inference_count, None, inferences).map(Some)
+    }
+
     // ===== Write methods =====
 
     async fn write_batch_request(&self, row: &BatchRequestRow<'_>) -> Result<(), Error> {
@@ -229,6 +297,7 @@ pub(super) fn build_insert_batch_requests_query(
     qb.push_values(rows.iter().zip(&timestamps), |mut b, (row, created_at)| {
         let status = match row.status {
             BatchStatus::Pending => "pending",
+            BatchStatus::Collecting => "collecting",
             BatchStatus::Completed => "completed",
             BatchStatus::Failed => "failed",
         };
@@ -430,7 +499,7 @@ fn build_get_batch_request_query(
             qb.push_bind(batch_id);
             qb.push(
                 r"
-                ORDER BY br.created_at DESC
+                ORDER BY br.created_at DESC, br.id DESC
                 LIMIT 1
                 ",
             );
@@ -463,7 +532,7 @@ fn build_get_batch_request_query(
             qb.push_bind(batch_id);
             qb.push(
                 r"
-                ORDER BY br.created_at DESC
+                ORDER BY br.created_at DESC, br.id DESC
                 LIMIT 1
                 ",
             );
@@ -629,6 +698,140 @@ fn build_get_completed_json_batch_inferences_query(
     }
 }
 
+const BATCH_REQUEST_HISTORY_SQL: &str = r"
+    SELECT id, status
+    FROM tensorzero.batch_requests
+    WHERE batch_id = $1
+    ORDER BY created_at DESC, id DESC
+";
+
+const BATCH_INFERENCES_PAGE_SQL: &str = r"
+    SELECT
+        bmi.inference_id,
+        bmi.episode_id,
+        (
+            EXISTS (SELECT 1 FROM tensorzero.chat_inferences ci WHERE ci.id = bmi.inference_id)
+            OR EXISTS (SELECT 1 FROM tensorzero.json_inferences ji WHERE ji.id = bmi.inference_id)
+        ) AS written
+    FROM tensorzero.batch_model_inferences bmi
+    WHERE bmi.batch_id = $1
+    ORDER BY bmi.inference_id
+    LIMIT $2 OFFSET $3
+";
+
+const BATCH_INFERENCE_COUNT_SQL: &str = r"
+    SELECT COUNT(*)
+    FROM tensorzero.batch_model_inferences
+    WHERE batch_id = $1
+";
+
+/// Builds a query that reduces `batch_requests` to one row per batch (its newest row plus
+/// aggregates), then looks up the inference count and latest `raw_response` for that page only.
+fn build_list_batch_requests_query(
+    params: &ListBatchRequestsParams,
+) -> QueryBuilder<sqlx::Postgres> {
+    let limit = if params.limit == 0 {
+        DEFAULT_INFERENCE_QUERY_LIMIT
+    } else {
+        params.limit
+    };
+    let order_direction = match params.pagination {
+        Some(PaginationParams::After { .. }) => "ASC",
+        Some(PaginationParams::Before { .. }) | None => "DESC",
+    };
+
+    let mut qb = QueryBuilder::new(
+        r"
+        SELECT
+            page.batch_id,
+            page.function_name,
+            page.variant_name,
+            page.model_name,
+            page.model_provider_name,
+            page.status,
+            page.created_at,
+            page.last_updated_at,
+            page.poll_count,
+            (
+                SELECT COUNT(*) FROM tensorzero.batch_model_inferences bmi
+                WHERE bmi.batch_id = page.batch_id
+            )::INTEGER AS inference_count,
+            NULL::UUID AS evaluation_run_id,
+            brd.raw_response AS latest_raw_response
+        FROM (
+            SELECT * FROM (
+                SELECT DISTINCT ON (br.batch_id)
+                    br.batch_id,
+                    br.id AS latest_id,
+                    br.function_name,
+                    br.variant_name,
+                    br.model_name,
+                    br.model_provider_name,
+                    br.status,
+                    MIN(br.created_at) OVER (PARTITION BY br.batch_id) AS created_at,
+                    br.created_at AS last_updated_at,
+                    (COUNT(*) OVER (PARTITION BY br.batch_id) - 1)::INTEGER AS poll_count
+                FROM tensorzero.batch_requests br
+                WHERE 1=1",
+    );
+
+    match params.pagination {
+        Some(PaginationParams::Before { id }) => {
+            qb.push(" AND br.batch_id < ");
+            qb.push_bind(id);
+        }
+        Some(PaginationParams::After { id }) => {
+            qb.push(" AND br.batch_id > ");
+            qb.push_bind(id);
+        }
+        None => {}
+    }
+    if let Some(function_name) = &params.function_name {
+        qb.push(" AND br.function_name = ");
+        qb.push_bind(function_name.clone());
+    }
+    if let Some(variant_name) = &params.variant_name {
+        qb.push(" AND br.variant_name = ");
+        qb.push_bind(variant_name.clone());
+    }
+    if let Some(model_name) = &params.model_name {
+        qb.push(" AND br.model_name = ");
+        qb.push_bind(model_name.clone());
+    }
+
+    qb.push(
+        r"
+                ORDER BY br.batch_id, br.created_at DESC, br.id DESC
+            ) latest
+            WHERE 1=1",
+    );
+    qb.push(match params.status {
+        BatchInferenceStatusFilter::All => "",
+        BatchInferenceStatusFilter::Active => {
+            " AND (latest.status = 'collecting' OR (latest.status = 'pending' AND latest.last_updated_at >= NOW() - INTERVAL '1 hour'))"
+        }
+        BatchInferenceStatusFilter::Stale => {
+            " AND latest.status = 'pending' AND latest.last_updated_at < NOW() - INTERVAL '1 hour'"
+        }
+        BatchInferenceStatusFilter::Completed => " AND latest.status = 'completed'",
+        BatchInferenceStatusFilter::Failed => " AND latest.status = 'failed'",
+    });
+    qb.push(" ORDER BY latest.batch_id ");
+    qb.push(order_direction);
+    qb.push(" LIMIT ");
+    qb.push_bind(i64::from(limit));
+    qb.push(
+        r"
+        ) page
+        LEFT JOIN tensorzero.batch_request_data brd
+            ON brd.id = page.latest_id AND brd.created_at = page.last_updated_at
+        ORDER BY page.batch_id ",
+    );
+    qb.push(order_direction);
+
+    qb
+}
+
 // =====================================================================
 // FromRow implementations for batch data
 // =====================================================================
@@ -685,6 +888,38 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for BatchModelInferenceRow<'st
             model_provider_name: Cow::Owned(row.try_get("model_provider_name")?),
             tags: tags.0,
             snapshot_hash,
+        })
+    }
+}
+
+/// Manual implementation of FromRow for BatchRequestSummaryRow.
+/// `latest_raw_response` is NULL when the data row was dropped due to retention policy.
+impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for BatchRequestSummaryRow {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
+        let poll_count: i32 = row.try_get("poll_count")?;
+        let inference_count: i32 = row.try_get("inference_count")?;
+
+        Ok(BatchRequestSummaryRow {
+            batch_id: row.try_get("batch_id")?,
+            function_name: row.try_get("function_name")?,
+            variant_name: row.try_get("variant_name")?,
+            model_name: row.try_get("model_name")?,
+            model_provider_name: row.try_get("model_provider_name")?,
+            status: row.try_get("status")?,
+            created_at: row.try_get("created_at")?,
+            last_updated_at: row.try_get("last_updated_at")?,
+            poll_count: u32::try_from(poll_count).map_err(|e| sqlx::Error::ColumnDecode {
+                index: "poll_count".to_string(),
+                source: Box::new(e),
+            })?,
+            inference_count: u32::try_from(inference_count).map_err(|e| {
+                sqlx::Error::ColumnDecode {
+                    index: "inference_count".to_string(),
+                    source: Box::new(e),
+                }
+            })?,
+            evaluation_run_id: row.try_get("evaluation_run_id")?,
+            latest_raw_response: row.try_get("latest_raw_response")?,
         })
     }
 }
@@ -750,7 +985,7 @@ mod tests {
             FROM tensorzero.batch_requests br
             LEFT JOIN tensorzero.batch_request_data brd ON brd.id = br.id AND brd.created_at = br.created_at
             WHERE br.batch_id = $1
-            ORDER BY br.created_at DESC
+            ORDER BY br.created_at DESC, br.id DESC
             LIMIT 1
             ",
         );
@@ -784,7 +1019,7 @@ mod tests {
             JOIN tensorzero.batch_requests br ON bi.batch_id = br.batch_id
             LEFT JOIN tensorzero.batch_request_data brd ON brd.id = br.id AND brd.created_at = br.created_at
             WHERE bi.inference_id = $1 AND bi.batch_id = $2
-            ORDER BY br.created_at DESC
+            ORDER BY br.created_at DESC, br.id DESC
             LIMIT 1
             ",
         );
@@ -933,6 +1168,124 @@ mod tests {
             WHERE ji.id = $1 AND ji.function_name = $2 AND ji.variant_name = $3
             GROUP BY ji.id, ji.episode_id, ji.variant_name, jio.output::text
             ",
+        );
+    }
+}
+
+#[cfg(test)]
+mod list_batch_requests_query_tests {
+    use googletest::prelude::*;
+    use uuid::Uuid;
+
+    use super::build_list_batch_requests_query;
+    use crate::db::batch_inference::{BatchInferenceStatusFilter, ListBatchRequestsParams};
+    use crate::db::inferences::PaginationParams;
+    use crate::db::test_helpers::{assert_query_contains, assert_query_equals};
+
+    #[gtest]
+    fn before_cursor_with_filters_and_stale_status() {
+        let qb = build_list_batch_requests_query(&ListBatchRequestsParams {
+            pagination: Some(PaginationParams::Before { id: Uuid::now_v7() }),
+            limit: 20,
+            function_name: Some("my_function".to_string()),
+            variant_name: None,
+            model_name: Some("my_model".to_string()),
+            status: BatchInferenceStatusFilter::Stale,
+        });
+        assert_query_equals(
+            qb.sql().as_str(),
+            r"
+            SELECT
+                page.batch_id,
+                page.function_name,
+                page.variant_name,
+                page.model_name,
+                page.model_provider_name,
+                page.status,
+                page.created_at,
+                page.last_updated_at,
+                page.poll_count,
+                (
+                    SELECT COUNT(*) FROM tensorzero.batch_model_inferences bmi
+                    WHERE bmi.batch_id = page.batch_id
+                )::INTEGER AS inference_count,
+                NULL::UUID AS evaluation_run_id,
+                brd.raw_response AS latest_raw_response
+            FROM (
+                SELECT * FROM (
+                    SELECT DISTINCT ON (br.batch_id)
+                        br.batch_id,
+                        br.id AS latest_id,
+                        br.function_name,
+                        br.variant_name,
+                        br.model_name,
+                        br.model_provider_name,
+                        br.status,
+                        MIN(br.created_at) OVER (PARTITION BY br.batch_id) AS created_at,
+                        br.created_at AS last_updated_at,
+                        (COUNT(*) OVER (PARTITION BY br.batch_id) - 1)::INTEGER AS poll_count
+                    FROM tensorzero.batch_requests br
+                    WHERE 1=1 AND br.batch_id < $1 AND br.function_name = $2 AND br.model_name = $3
+                    ORDER BY br.batch_id, br.created_at DESC, br.id DESC
+                ) latest
+                WHERE 1=1 AND latest.status = 'pending' AND latest.last_updated_at < NOW() - INTERVAL '1 hour'
+                ORDER BY latest.batch_id DESC LIMIT $4
+            ) page
+            LEFT JOIN tensorzero.batch_request_data brd
+                ON brd.id = page.latest_id AND brd.created_at = page.last_updated_at
+            ORDER BY page.batch_id DESC
+            ",
+        );
+    }
+
+    #[gtest]
+    fn after_cursor_sorts_ascending() {
+        let qb = build_list_batch_requests_query(&ListBatchRequestsParams {
+            pagination: Some(PaginationParams::After { id: Uuid::now_v7() }),
+            limit: 20,
+            variant_name: Some("my_variant".to_string()),
+            ..Default::default()
+        });
+        let sql = qb.sql();
+        assert_query_contains(
+            sql.as_str(),
+            "WHERE 1=1 AND br.batch_id > $1 AND br.variant_name = $2",
+        );
+        assert_query_contains(
+            sql.as_str(),
+            ") latest WHERE 1=1 ORDER BY latest.batch_id ASC LIMIT $3",
+        );
+        assert_query_contains(sql.as_str(), "ORDER BY page.batch_id ASC");
+    }
+
+    #[gtest]
+    fn status_filters_apply_to_the_newest_row() {
+        let status_sql = |status| {
+            build_list_batch_requests_query(&ListBatchRequestsParams {
+                limit: 20,
+                status,
+                ..Default::default()
+            })
+            .sql()
+            .as_str()
+            .to_string()
+        };
+
+        assert_query_contains(
+            &status_sql(BatchInferenceStatusFilter::Active),
+            ") latest WHERE 1=1 AND (latest.status = 'collecting' OR (latest.status = 'pending' AND latest.last_updated_at >= NOW() - INTERVAL '1 hour')) ORDER BY",
+        );
+        assert_query_contains(
+            &status_sql(BatchInferenceStatusFilter::Completed),
+            ") latest WHERE 1=1 AND latest.status = 'completed' ORDER BY",
+        );
+        assert_query_contains(
+            &status_sql(BatchInferenceStatusFilter::Failed),
+            ") latest WHERE 1=1 AND latest.status = 'failed' ORDER BY",
+        );
+        assert_query_contains(
+            &status_sql(BatchInferenceStatusFilter::All),
+            "FROM tensorzero.batch_requests br WHERE 1=1 ORDER BY br.batch_id, br.created_at DESC, br.id DESC ) latest WHERE 1=1 ORDER BY latest.batch_id DESC LIMIT $1",
         );
     }
 }

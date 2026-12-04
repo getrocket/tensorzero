@@ -33,7 +33,9 @@ use crate::error::{
 use crate::http::TensorzeroHttpClient;
 use crate::inference::InferenceProvider;
 use crate::inference::types::ObjectStorageFile;
-use crate::inference::types::batch::{BatchRequestRow, PollBatchInferenceResponse};
+use crate::inference::types::batch::{
+    BatchRequestRow, CollectBatchInferenceResponse, PollBatchInferenceResponse,
+};
 use crate::inference::types::batch::{
     ProviderBatchInferenceOutput, ProviderBatchInferenceResponse,
 };
@@ -915,14 +917,15 @@ impl InferenceProvider for OpenAIProvider {
                 });
             }
         };
-        let status: BatchStatus = response.status.into();
         let raw_response = text;
-        match status {
-            BatchStatus::Pending => Ok(PollBatchInferenceResponse::Pending {
+        match response.status {
+            OpenAIBatchStatus::Validating
+            | OpenAIBatchStatus::InProgress
+            | OpenAIBatchStatus::Finalizing => Ok(PollBatchInferenceResponse::Pending {
                 raw_request,
                 raw_response,
             }),
-            BatchStatus::Completed => {
+            OpenAIBatchStatus::Completed => {
                 // If error_file_id is set but there's no output_file_id, the entire
                 // batch failed — no usable results exist. If both are set, it's a
                 // partial failure and we should still process the available output.
@@ -936,34 +939,79 @@ impl InferenceProvider for OpenAIProvider {
                         raw_response,
                     });
                 }
-                let output_file_id = response.output_file_id.as_ref().ok_or_else(|| {
-                    Error::new(ErrorDetails::InferenceServer {
-                        message: "Output file ID is missing".to_string(),
-                        raw_request: Some(
-                            serde_json::to_string(&batch_request).unwrap_or_default(),
-                        ),
-                        raw_response: Some(raw_response.clone()),
-                        provider_type: PROVIDER_TYPE.to_string(),
-                        api_type,
-                    })
-                })?;
-                let response = self
-                    .collect_finished_batch(
-                        output_file_id,
-                        http_client,
-                        dynamic_api_keys,
-                        raw_request,
+                if response.output_file_id.is_none() {
+                    return Err(missing_output_file_id_error(
+                        batch_request,
                         raw_response,
-                    )
-                    .await?;
-                Ok(PollBatchInferenceResponse::Completed(response))
+                        api_type,
+                    ));
+                }
+                Ok(PollBatchInferenceResponse::Ready {
+                    raw_request,
+                    raw_response,
+                })
             }
-            BatchStatus::Failed => Ok(PollBatchInferenceResponse::Failed {
+            OpenAIBatchStatus::Failed
+            | OpenAIBatchStatus::Expired
+            | OpenAIBatchStatus::Cancelling
+            | OpenAIBatchStatus::Cancelled => Ok(PollBatchInferenceResponse::Failed {
                 raw_request,
                 raw_response,
             }),
         }
     }
+
+    #[instrument(skip_all, fields(batch_request = ?batch_request))]
+    async fn collect_batch_inference<'a>(
+        &'a self,
+        batch_request: &'a BatchRequestRow<'a>,
+        raw_request: String,
+        raw_response: String,
+        http_client: &'a TensorzeroHttpClient,
+        dynamic_api_keys: &'a InferenceCredentials,
+    ) -> Result<CollectBatchInferenceResponse, Error> {
+        let api_type: ApiType = self.api_type.into();
+        let response: OpenAIBatchResponse = serde_json::from_str(&raw_response).map_err(|e| {
+            Error::new(ErrorDetails::InferenceServer {
+                message: format!("Error parsing JSON response: {e}, text: {raw_response}"),
+                raw_request: Some(raw_request.clone()),
+                raw_response: Some(raw_response.clone()),
+                provider_type: PROVIDER_TYPE.to_string(),
+                api_type,
+            })
+        })?;
+        let Some(output_file_id) = response.output_file_id else {
+            return Err(missing_output_file_id_error(
+                batch_request,
+                raw_response,
+                api_type,
+            ));
+        };
+        let response = self
+            .collect_finished_batch(
+                &output_file_id,
+                http_client,
+                dynamic_api_keys,
+                raw_request,
+                raw_response,
+            )
+            .await?;
+        Ok(CollectBatchInferenceResponse::Completed(response))
+    }
+}
+
+fn missing_output_file_id_error(
+    batch_request: &BatchRequestRow<'_>,
+    raw_response: String,
+    api_type: ApiType,
+) -> Error {
+    Error::new(ErrorDetails::InferenceServer {
+        message: "Output file ID is missing".to_string(),
+        raw_request: Some(serde_json::to_string(batch_request).unwrap_or_default()),
+        raw_response: Some(raw_response),
+        provider_type: PROVIDER_TYPE.to_string(),
+        api_type,
+    })
 }
 
 fn apply_inference_params(
@@ -3248,21 +3296,6 @@ enum OpenAIBatchStatus {
     Expired,
     Cancelling,
     Cancelled,
-}
-
-impl From<OpenAIBatchStatus> for BatchStatus {
-    fn from(status: OpenAIBatchStatus) -> Self {
-        match status {
-            OpenAIBatchStatus::Completed => BatchStatus::Completed,
-            OpenAIBatchStatus::Validating
-            | OpenAIBatchStatus::InProgress
-            | OpenAIBatchStatus::Finalizing => BatchStatus::Pending,
-            OpenAIBatchStatus::Failed
-            | OpenAIBatchStatus::Expired
-            | OpenAIBatchStatus::Cancelling
-            | OpenAIBatchStatus::Cancelled => BatchStatus::Failed,
-        }
-    }
 }
 
 impl TryFrom<OpenAIBatchFileRow> for ProviderBatchInferenceOutput {

@@ -18,7 +18,10 @@ use crate::config::snapshot::{ConfigSnapshot, SnapshotHash};
 use crate::config::{Config, MetricConfigLevel};
 use crate::db::BatchWriterHandle;
 use crate::db::TimeWindow;
-use crate::db::batch_inference::{BatchInferenceQueries, CompletedBatchInferenceRow};
+use crate::db::batch_inference::{
+    BatchInferenceQueries, BatchRequestDetail, BatchRequestSummaryRow, CompletedBatchInferenceRow,
+    ListBatchRequestsParams,
+};
 use crate::db::clickhouse::ClickHouseConnectionInfo;
 use crate::db::clickhouse::clickhouse_client::ClickHouseClientType;
 use crate::db::datasets::{
@@ -656,6 +659,24 @@ impl BatchInferenceQueries for DelegatingDatabaseConnection {
                 variant_name,
                 inference_id,
             )
+            .await
+    }
+
+    async fn list_batch_requests(
+        &self,
+        params: &ListBatchRequestsParams,
+    ) -> Result<Vec<BatchRequestSummaryRow>, Error> {
+        self.get_database().list_batch_requests(params).await
+    }
+
+    async fn get_batch_request_detail(
+        &self,
+        batch_id: Uuid,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Option<BatchRequestDetail>, Error> {
+        self.get_database()
+            .get_batch_request_detail(batch_id, limit, offset)
             .await
     }
 

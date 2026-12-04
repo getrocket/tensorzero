@@ -86,6 +86,14 @@ pub fn build_internal_non_otel_enabled_routes() -> Router<SwappableAppStateData>
             get(endpoints::internal::inference_metadata::get_inference_metadata_handler),
         )
         .route(
+            "/internal/batch_inferences",
+            get(endpoints::internal::batch_inferences::list_batch_inferences_handler),
+        )
+        .route(
+            "/internal/batch_inferences/{batch_id}",
+            get(endpoints::internal::batch_inferences::get_batch_inference_handler),
+        )
+        .route(
             "/internal/ui_config",
             get(endpoints::ui::get_config::ui_config_handler),
         )
