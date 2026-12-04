@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Formats the Rust and UI code in the checkout, then lints the UI, in Docker,
+# so the host needs only Docker and git.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+docker run --rm -v "$PWD:/work" -w /work/crates rust:1.94.0-trixie \
+    bash -euo pipefail -c 'rustup component add rustfmt && cargo fmt --all'
+
+docker run --rm -v "$PWD:/work" -w /work \
+    -v t0-format-and-lint-pnpm-store:/pnpm-store \
+    -v t0-format-and-lint-node-modules:/work/node_modules \
+    -v t0-format-and-lint-ui-node-modules:/work/ui/node_modules \
+    -v t0-format-and-lint-tensorzero-node-node-modules:/work/crates/tensorzero-node/node_modules \
+    node:24.13.0-trixie-slim bash -euo pipefail -c '
+        npm install -g pnpm@10.33.0
+        pnpm install --frozen-lockfile --store-dir /pnpm-store
+        pnpm --filter=tensorzero-ui run format
+        pnpm --filter=tensorzero-ui run lint'
