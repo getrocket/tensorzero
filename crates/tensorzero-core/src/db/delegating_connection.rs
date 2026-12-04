@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -547,6 +548,16 @@ impl InferenceQueries for DelegatingDatabaseConnection {
     ) -> Result<Vec<FunctionInferenceCount>, Error> {
         self.get_database()
             .list_functions_with_inference_count()
+            .await
+    }
+
+    async fn run_inference_id_query(
+        &self,
+        query: &str,
+        max_execution_time: Duration,
+    ) -> Result<Vec<Uuid>, Error> {
+        self.get_database()
+            .run_inference_id_query(query, max_execution_time)
             .await
     }
 }

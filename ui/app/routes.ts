@@ -21,6 +21,10 @@ export default [
 
     ...prefix("datasets", [
       route("counts", "routes/api/datasets/counts.route.ts"),
+      route(
+        "clickhouse_query_preview",
+        "routes/api/datasets/clickhouse_query_preview.route.ts",
+      ),
     ]),
 
     route(

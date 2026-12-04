@@ -370,6 +370,32 @@ class GetDatapointsRequest:
 
 
 @dataclass(kw_only=True)
+class PreviewClickhouseQueryRequest:
+    """
+    Request to count the inference IDs a ClickHouse query returns, before creating datapoints from them.
+    Used by the `POST /v1/datasets/preview_clickhouse_query` endpoint.
+    """
+
+    query: str
+    """
+    A read-only ClickHouse query returning a single `id` column of type `UUID`,
+    with at most 10,000 rows and no duplicate IDs.
+    """
+
+
+@dataclass(kw_only=True)
+class PreviewClickhouseQueryResponse:
+    """
+    Response from previewing a ClickHouse query.
+    """
+
+    count: int
+    """
+    The number of inference IDs the query returns.
+    """
+
+
+@dataclass(kw_only=True)
 class InferenceFilterFloatMetric(FloatMetricFilter):
     """
     Filter by the value of a float metric
@@ -2136,8 +2162,35 @@ class CreateDatapointsFromInferenceRequestParamsInferenceQuery:
     """
 
 
+@dataclass(kw_only=True)
+class CreateDatapointsFromInferenceRequestParamsClickhouseQuery:
+    """
+    Create datapoints from the inference IDs returned by a ClickHouse query.
+    Only available when ClickHouse is the primary datastore.
+    """
+
+    function_name: str
+    """
+    The function that every returned inference must belong to.
+    """
+    query: str
+    """
+    A read-only ClickHouse query returning a single `id` column of type `UUID`,
+    with at most 10,000 rows and no duplicate IDs.
+    """
+    type: Literal["clickhouse_query"] = "clickhouse_query"
+    output_source: InferenceOutputSource | None = None
+    """
+    When creating the datapoint, this specifies the source of the output for the datapoint.
+    If not provided, by default we will use the original inference output as the datapoint's output
+    (equivalent to `inference`).
+    """
+
+
 CreateDatapointsFromInferenceRequestParams = (
-    CreateDatapointsFromInferenceRequestParamsInferenceIds | CreateDatapointsFromInferenceRequestParamsInferenceQuery
+    CreateDatapointsFromInferenceRequestParamsInferenceIds
+    | CreateDatapointsFromInferenceRequestParamsInferenceQuery
+    | CreateDatapointsFromInferenceRequestParamsClickhouseQuery
 )
 
 

@@ -147,6 +147,15 @@ impl SimpleTool for CreateDatapointsFromInferencesTool {
         ctx: SimpleToolContext<'_>,
         _idempotency_key: &str,
     ) -> ToolResult<<Self as ToolMetadata>::Output> {
+        if matches!(
+            llm_params.params,
+            CreateDatapointsFromInferenceRequestParams::ClickhouseQuery { .. }
+        ) {
+            return Err(AutopilotToolError::validation(
+                "The `clickhouse_query` type is not available in this tool. Use `inference_ids` or `inference_query`.",
+            )
+            .into());
+        }
         ctx.client()
             .create_datapoints_from_inferences(llm_params.dataset_name, llm_params.params)
             .await

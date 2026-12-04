@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::time::Duration;
 use tensorzero_derive::TensorZeroDeserialize;
 use uuid::Uuid;
 
@@ -32,6 +33,9 @@ use crate::stored_inference::{
 use crate::tool::{ToolCallConfigDatabaseInsert, deserialize_optional_tool_info};
 
 pub(crate) const DEFAULT_INFERENCE_QUERY_LIMIT: u32 = 20;
+
+/// Maximum number of rows that `InferenceQueries::run_inference_id_query` accepts.
+pub const MAX_INFERENCE_ID_QUERY_ROWS: usize = 10_000;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ClickHouseStoredChatInferenceWithDispreferredOutputs {
@@ -560,4 +564,14 @@ pub trait InferenceQueries {
     async fn list_functions_with_inference_count(
         &self,
     ) -> Result<Vec<FunctionInferenceCount>, Error>;
+
+    /// Runs a caller-supplied ClickHouse query read-only and returns the inference ids it selects.
+    /// The query must return a single `id` column of type `UUID`, with at most
+    /// `MAX_INFERENCE_ID_QUERY_ROWS` rows and no duplicate ids.
+    /// Only ClickHouse supports this; other backends return an error.
+    async fn run_inference_id_query(
+        &self,
+        query: &str,
+        max_execution_time: Duration,
+    ) -> Result<Vec<Uuid>, Error>;
 }

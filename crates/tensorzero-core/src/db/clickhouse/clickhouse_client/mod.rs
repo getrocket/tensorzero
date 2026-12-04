@@ -21,6 +21,20 @@ pub use production_clickhouse_client::ProductionClickHouseClient;
 mod disabled_clickhouse_client;
 mod production_clickhouse_client;
 
+/// The result of a query sent through `ClickHouseClient::run_query_with_settings`.
+#[derive(Debug)]
+pub enum SettingsQueryResponse {
+    /// ClickHouse answered with HTTP 200. `format` is its `X-ClickHouse-Format` header.
+    Success {
+        body: String,
+        format: Option<String>,
+    },
+    /// ClickHouse refused or aborted the query and set `X-ClickHouse-Exception-Code`.
+    QueryException { message: String },
+    /// The response body exceeded the caller's `max_response_bytes`.
+    ResponseTooLarge,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClickHouseClientType {
     Production,
@@ -76,6 +90,17 @@ pub trait ClickHouseClient: Send + Sync + Debug + HealthCheckable {
         query: String,
         parameters: &HashMap<&str, &str>,
     ) -> Result<ClickHouseResponse, DelayedError>;
+
+    /// Runs a query with the given ClickHouse settings sent as HTTP query parameters.
+    /// Unlike `run_query_synchronous`, it adds no settings of its own.
+    /// It stops reading the response body once it exceeds `max_response_bytes`.
+    /// Transport failures and error statuses without a ClickHouse exception are errors.
+    async fn run_query_with_settings(
+        &self,
+        query: String,
+        settings: &HashMap<&str, &str>,
+        max_response_bytes: usize,
+    ) -> Result<SettingsQueryResponse, DelayedError>;
 
     /// Runs a query with external data
     async fn run_query_with_external_data(
@@ -140,6 +165,12 @@ mock! {
             query: String,
             parameters: &'b HashMap<&'c str, &'d str>,
         ) -> Result<ClickHouseResponse, DelayedError>;
+        async fn run_query_with_settings<'a, 'b, 'c, 'd>(
+            &'a self,
+            query: String,
+            settings: &'b HashMap<&'c str, &'d str>,
+            max_response_bytes: usize,
+        ) -> Result<SettingsQueryResponse, DelayedError>;
         async fn run_query_with_external_data(
             &self,
             external_data: ExternalDataInfo,

@@ -814,6 +814,53 @@ async fn test_create_datapoints_from_inferences_tool_error(pool: PgPool) {
     assert!(result.is_err(), "Should return error when client fails");
 }
 
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn test_create_datapoints_from_inferences_tool_refuses_clickhouse_query(pool: PgPool) {
+    let llm_params = CreateDatapointsFromInferencesToolParams {
+        dataset_name: "test_dataset".to_string(),
+        params: CreateDatapointsFromInferenceRequestParams::ClickhouseQuery {
+            function_name: "test_function".to_string(),
+            query: "SELECT id FROM ChatInference".to_string(),
+            output_source: None,
+        },
+    };
+
+    let side_info = AutopilotSideInfo {
+        tool_call_event_id: Uuid::now_v7(),
+        session_id: Uuid::now_v7(),
+        config_snapshot_hash: "1234567".to_string(),
+        optimization: OptimizationWorkflowSideInfo::default(),
+    };
+
+    let mut mock_client = MockTensorZeroClient::new();
+    mock_client
+        .expect_create_datapoints_from_inferences()
+        .times(0);
+
+    let tool = CreateDatapointsFromInferencesTool;
+    let t0_client: Arc<dyn durable_tools::TensorZeroClient> = Arc::new(mock_client);
+    let noop_heartbeater: Arc<dyn durable_tools::Heartbeater> =
+        Arc::new(durable_tools::NoopHeartbeater);
+    let registry = ToolRegistry::new();
+    let ctx = SimpleToolContext::new(&pool, &t0_client, &noop_heartbeater, &registry);
+
+    let error = tool
+        .execute_erased(
+            serde_json::to_value(&llm_params).expect("Failed to serialize llm_params"),
+            serde_json::to_value(&side_info).expect("Failed to serialize side_info"),
+            ctx,
+            "test-idempotency-key",
+        )
+        .await
+        .expect_err("The tool should refuse `clickhouse_query` requests");
+
+    let error_text = format!("{error:?}");
+    assert!(
+        error_text.contains("`clickhouse_query` type is not available in this tool"),
+        "Unexpected error: {error_text}"
+    );
+}
+
 // ===== ListDatasetsTool Tests =====
 
 #[sqlx::test(migrator = "MIGRATOR")]

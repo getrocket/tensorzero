@@ -360,6 +360,8 @@ export * from "./OrderBy";
 export * from "./OrderByTerm";
 export * from "./OrderDirection";
 export * from "./PathWithContents";
+export * from "./PreviewClickhouseQueryRequest";
+export * from "./PreviewClickhouseQueryResponse";
 export * from "./ProviderConfig";
 export * from "./ProviderTool";
 export * from "./ProviderToolScope";

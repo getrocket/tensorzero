@@ -39,15 +39,29 @@ export async function action({ request }: ActionFunctionArgs) {
     }
 
     // Build the request for the from_inferences API
-    const apiRequest: CreateDatapointsFromInferenceRequest = {
-      type: "inference_query",
-      function_name: functionName,
-      variant_name: formValues.variant_name,
-      episode_id: formValues.episode_id,
-      search_query_experimental: formValues.search_query,
-      filters: formValues.filters,
-      output_source: formValues.output_source,
-    };
+    let apiRequest: CreateDatapointsFromInferenceRequest;
+    if (formValues.mode === "clickhouse_query") {
+      const query = formValues.clickhouse_query;
+      if (!query) {
+        throw new Error("ClickHouse query is required");
+      }
+      apiRequest = {
+        type: "clickhouse_query",
+        function_name: functionName,
+        query,
+        output_source: formValues.output_source,
+      };
+    } else {
+      apiRequest = {
+        type: "inference_query",
+        function_name: functionName,
+        variant_name: formValues.variant_name,
+        episode_id: formValues.episode_id,
+        search_query_experimental: formValues.search_query,
+        filters: formValues.filters,
+        output_source: formValues.output_source,
+      };
+    }
 
     const client = getTensorZeroClient();
     const response = await client.createDatapointsFromInferences(

@@ -8,6 +8,7 @@ use crate::config::{
     Config, MetricConfig, MetricConfigLevel, MetricConfigOptimize, MetricConfigType,
 };
 use crate::db::TimeWindow;
+use crate::db::clickhouse::inference_id_query;
 use crate::db::clickhouse::parse_count;
 use crate::db::clickhouse::query_builder::parameters::add_parameter;
 use crate::db::clickhouse::query_builder::{
@@ -445,6 +446,14 @@ impl InferenceQueries for ClickHouseConnectionInfo {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(result)
+    }
+
+    async fn run_inference_id_query(
+        &self,
+        query: &str,
+        max_execution_time: Duration,
+    ) -> Result<Vec<Uuid>, Error> {
+        inference_id_query::run_inference_id_query(self, query, max_execution_time).await
     }
 }
 

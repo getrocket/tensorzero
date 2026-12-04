@@ -3,6 +3,9 @@
 //! Tests for basic inference queries and filters work with both backends.
 
 use std::path::Path;
+use std::time::Duration;
+
+use googletest::prelude::*;
 
 use crate::db::get_test_postgres;
 
@@ -1906,4 +1909,151 @@ async fn test_list_inferences_union_returns_metadata_only_postgres() {
             }
         }
     }
+}
+
+// ===== ClickHouse inference id queries =====
+
+#[gtest]
+#[tokio::test]
+async fn test_run_inference_id_query_returns_ids_clickhouse() {
+    let conn = tensorzero_core::db::clickhouse::test_helpers::get_clickhouse().await;
+    let id = Uuid::parse_str("0196c682-72e0-7c83-a92b-9d1a3c7630f2").expect("Valid UUID");
+
+    let ids = conn
+        .run_inference_id_query(
+            "WITH picked AS (SELECT id, function_name FROM ChatInference \
+             WHERE id = toUUID('0196c682-72e0-7c83-a92b-9d1a3c7630f2') LIMIT 1 BY function_name) \
+             SELECT id FROM picked",
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("a valid query should succeed");
+
+    expect_that!(&ids, elements_are![eq(&id)]);
+}
+
+#[gtest]
+#[tokio::test]
+async fn test_run_inference_id_query_times_out_clickhouse() {
+    let conn = tensorzero_core::db::clickhouse::test_helpers::get_clickhouse().await;
+
+    // The scalar subquery counts 10^11 generated rows over many blocks, far past the one-second limit.
+    let error = conn
+        .run_inference_id_query(
+            "SELECT generateUUIDv7() AS id FROM numbers(1) WHERE (SELECT count() FROM numbers(100000000000)) > 0",
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("a query running past `max_execution_time` should fail");
+
+    let message = error.to_string();
+    expect_that!(
+        message.as_str(),
+        starts_with("The ClickHouse query failed: ")
+    );
+    expect_that!(message.as_str(), contains_substring("TIMEOUT_EXCEEDED"));
+}
+
+#[gtest]
+#[tokio::test]
+async fn test_run_inference_id_query_rejects_too_many_rows_clickhouse() {
+    let conn = tensorzero_core::db::clickhouse::test_helpers::get_clickhouse().await;
+
+    let error = conn
+        .run_inference_id_query(
+            "SELECT generateUUIDv7() AS id FROM numbers(20000)",
+            Duration::from_secs(60),
+        )
+        .await
+        .expect_err("more than 10,000 rows should fail");
+
+    let message = error.to_string();
+    expect_that!(
+        message.as_str(),
+        eq("The ClickHouse query returned more than 10000 rows. It must return at most 10000.")
+    );
+}
+
+#[gtest]
+#[tokio::test]
+async fn test_run_inference_id_query_rejects_format_clause_clickhouse() {
+    let conn = tensorzero_core::db::clickhouse::test_helpers::get_clickhouse().await;
+
+    let error = conn
+        .run_inference_id_query(
+            "SELECT generateUUIDv7() AS id FORMAT TSV",
+            Duration::from_secs(60),
+        )
+        .await
+        .expect_err("a `FORMAT` clause should fail");
+
+    let message = error.to_string();
+    expect_that!(
+        message.as_str(),
+        eq(
+            "The ClickHouse query must not set its own output format. Remove any `FORMAT` clause from the query."
+        )
+    );
+}
+
+#[gtest]
+#[tokio::test]
+async fn test_run_inference_id_query_rejects_oversized_response_clickhouse() {
+    let conn = tensorzero_core::db::clickhouse::test_helpers::get_clickhouse().await;
+
+    // Three 1 MB values arrive in a single block, which `max_result_bytes` does not stop.
+    let error = conn
+        .run_inference_id_query(
+            "SELECT repeat('x', 1000000) AS id FROM numbers(3)",
+            Duration::from_secs(60),
+        )
+        .await
+        .expect_err("a response over the size cap should fail");
+
+    let message = error.to_string();
+    expect_that!(
+        message.as_str(),
+        eq(
+            "The ClickHouse query response is larger than 1048576 bytes. It must return a single `id` column of at most 10000 rows."
+        )
+    );
+}
+
+#[gtest]
+#[tokio::test]
+async fn test_run_inference_id_query_rejects_writes_clickhouse() {
+    let conn = tensorzero_core::db::clickhouse::test_helpers::get_clickhouse().await;
+
+    let error = conn
+        .run_inference_id_query(
+            "INSERT INTO FUNCTION null('x UInt8') VALUES (1)",
+            Duration::from_secs(60),
+        )
+        .await
+        .expect_err("a write statement should fail");
+
+    let message = error.to_string();
+    expect_that!(message.as_str(), contains_substring("readonly mode"));
+}
+
+#[gtest]
+#[tokio::test]
+async fn test_run_inference_id_query_unavailable_postgres() {
+    let conn = get_test_postgres().await;
+
+    let error = conn
+        .run_inference_id_query(
+            "SELECT toUUID('0196c682-72e0-7c83-a92b-9d1a3c7630f2') AS id",
+            Duration::from_secs(60),
+        )
+        .await
+        .expect_err("Postgres should not run ClickHouse queries");
+
+    let message = error.to_string();
+    expect_that!(
+        message.as_str(),
+        eq(
+            "ClickHouse queries are only available on ClickHouse. This gateway uses Postgres as its primary datastore."
+        )
+    );
 }

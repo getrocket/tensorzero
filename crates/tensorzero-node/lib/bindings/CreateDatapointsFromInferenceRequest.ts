@@ -90,4 +90,22 @@ export type CreateDatapointsFromInferenceRequest =
        *   on the data volume.
        */
       search_query_experimental?: string;
+    }
+  | {
+      type: "clickhouse_query";
+      /**
+       * The function that every returned inference must belong to.
+       */
+      function_name: string;
+      /**
+       * A read-only ClickHouse query returning a single `id` column of type `UUID`,
+       * with at most 10,000 rows and no duplicate IDs.
+       */
+      query: string;
+      /**
+       * When creating the datapoint, this specifies the source of the output for the datapoint.
+       * If not provided, by default we will use the original inference output as the datapoint's output
+       * (equivalent to `inference`).
+       */
+      output_source?: InferenceOutputSource;
     };

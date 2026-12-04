@@ -83,6 +83,8 @@ import type {
   ListWorkflowEvaluationRunEpisodesByTaskNameResponse,
   ListWorkflowEvaluationRunsResponse,
   MetricsWithFeedbackResponse,
+  PreviewClickhouseQueryRequest,
+  PreviewClickhouseQueryResponse,
   RunEvaluationRequest,
   StartBatchEvaluationOutput,
   SearchEvaluationRunsResponse,
@@ -1008,6 +1010,28 @@ export class TensorZeroClient extends BaseTensorZeroClient {
       this.handleHttpError({ message, response });
     }
     return (await response.json()) as CreateDatapointsResponse;
+  }
+
+  /**
+   * Counts the inference IDs a ClickHouse query returns, applying the same validation
+   * as creating datapoints from a `clickhouse_query` request.
+   * @param request - The request containing the ClickHouse query
+   * @returns A promise that resolves with the number of inference IDs
+   * @throws Error if the request fails
+   */
+  async previewClickhouseQuery(
+    request: PreviewClickhouseQueryRequest,
+  ): Promise<PreviewClickhouseQueryResponse> {
+    const endpoint = "/v1/datasets/preview_clickhouse_query";
+    const response = await this.fetch(endpoint, {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return (await response.json()) as PreviewClickhouseQueryResponse;
   }
 
   /**
