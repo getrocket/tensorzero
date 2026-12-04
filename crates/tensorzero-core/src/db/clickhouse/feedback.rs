@@ -397,10 +397,10 @@ impl ClickHouseConnectionInfo {
 
 /// Builds the SQL query for querying metrics with feedback for a function
 ///
-/// This query uses FeedbackByVariantStatistics (a pre-aggregated table) for
-/// boolean/float metrics, making it very fast. Demonstrations are queried
-/// separately with a simple join. The metric_type is not returned from the
-/// database - it should be looked up from the config at the endpoint level.
+/// Counts the feedback targets (inferences or episodes) that have feedback for each metric, so
+/// repeated feedback on the same target counts once. Demonstrations are queried separately with a
+/// simple join. The metric_type is not returned from the database - it should be looked up from the
+/// config at the endpoint level.
 fn build_metrics_with_feedback_query(
     function_name: &str,
     inference_table: &str,
@@ -416,8 +416,6 @@ fn build_metrics_with_feedback_query(
         ""
     };
 
-    // Use FeedbackByVariantStatistics for boolean/float metrics (pre-aggregated, fast)
-    // and a simple query for demonstrations
     let query = format!(
         r"
         SELECT
@@ -425,13 +423,20 @@ fn build_metrics_with_feedback_query(
           metric_name,
           feedback_count
         FROM (
-          -- Boolean/float metrics from pre-aggregated table (very fast)
+          -- Boolean/float metrics: targets with feedback
           SELECT
             function_name,
             metric_name,
-            toUInt32(sum(count)) as feedback_count
-          FROM FeedbackByVariantStatistics
-          WHERE function_name = {{function_name:String}} {variant_clause}
+            toUInt32(uniqExact(target_id_uint)) as feedback_count
+          FROM (
+            SELECT function_name, metric_name, target_id_uint
+            FROM FloatMetricFeedbackByVariant
+            WHERE function_name = {{function_name:String}} {variant_clause}
+            UNION ALL
+            SELECT function_name, metric_name, target_id_uint
+            FROM BooleanMetricFeedbackByVariant
+            WHERE function_name = {{function_name:String}} {variant_clause}
+          )
           GROUP BY function_name, metric_name
           HAVING feedback_count > 0
 
@@ -441,7 +446,7 @@ fn build_metrics_with_feedback_query(
           SELECT
             {{function_name:String}} as function_name,
             'demonstration' as metric_name,
-            toUInt32(COUNT(*)) as feedback_count
+            toUInt32(uniqExact(inference_id)) as feedback_count
           FROM DemonstrationFeedback
           WHERE inference_id IN (SELECT id FROM {inference_table} WHERE function_name = {{function_name:String}} {variant_clause})
           HAVING feedback_count > 0
@@ -660,6 +665,36 @@ fn build_variant_performance_query(
     (query, query_params)
 }
 
+/// Selects the latest value of the metric `{metric_name:String}` of the function
+/// `{function_name:String}` for each feedback target (inference or episode), as `variant_name`,
+/// `target_id_uint`, `latest_value` (`Float32`) and `latest_id_uint` (the id of the latest
+/// feedback, a UUIDv7). Feedback ids are time-ordered, so later feedback for a target replaces
+/// earlier feedback, and repeated feedback counts once.
+///
+/// `variant_filter` and `target_filter` are SQL fragments, each empty or starting with ` AND`.
+fn latest_metric_values_subquery(variant_filter: &str, target_filter: &str) -> String {
+    format!(
+        r"
+    SELECT
+        variant_name,
+        target_id_uint,
+        argMax(value, id_uint) AS latest_value,
+        max(id_uint) AS latest_id_uint
+    FROM (
+        SELECT variant_name, target_id_uint, value, id_uint
+        FROM FloatMetricFeedbackByVariant
+        WHERE function_name = {{function_name:String}}
+          AND metric_name = {{metric_name:String}}{variant_filter}{target_filter}
+        UNION ALL
+        SELECT variant_name, target_id_uint, toFloat32(value) AS value, id_uint
+        FROM BooleanMetricFeedbackByVariant
+        WHERE function_name = {{function_name:String}}
+          AND metric_name = {{metric_name:String}}{variant_filter}{target_filter}
+    )
+    GROUP BY variant_name, target_id_uint"
+    )
+}
+
 // Implementation of FeedbackQueries trait
 #[async_trait]
 impl FeedbackQueries for ClickHouseConnectionInfo {
@@ -688,78 +723,45 @@ impl FeedbackQueries for ClickHouseConnectionInfo {
             }
         };
 
-        let query = if let Some(ns) = namespace {
-            // Namespace-filtered query: join raw feedback tables with InferenceTag
-            let escaped_namespace = escape_string_for_clickhouse_literal(ns);
-            let limit_clause = match max_samples_per_variant {
-                Some(limit) => {
-                    format!("\n    ORDER BY id_uint DESC\n    LIMIT {limit} BY variant_name")
-                }
-                None => String::new(),
-            };
+        let target_filter = match namespace {
+            Some(ns) => {
+                let escaped_namespace = escape_string_for_clickhouse_literal(ns);
+                format!(
+                    r"
+          AND target_id_uint IN (
+              SELECT toUInt128(inference_id) FROM InferenceTag
+              WHERE function_name = {{function_name:String}}
+                AND key = 'tensorzero::namespace' AND value = '{escaped_namespace}'
+              UNION ALL
+              SELECT DISTINCT episode_id_uint FROM InferenceByEpisodeId
+              WHERE id_uint IN (
+                  SELECT toUInt128(inference_id) FROM InferenceTag
+                  WHERE function_name = {{function_name:String}}
+                    AND key = 'tensorzero::namespace' AND value = '{escaped_namespace}'
+              )
+          )"
+                )
+            }
+            None => String::new(),
+        };
+        let limit_clause = match max_samples_per_variant {
+            Some(limit) => {
+                format!("\n    ORDER BY latest_id_uint DESC\n    LIMIT {limit} BY variant_name")
+            }
+            None => String::new(),
+        };
+        let latest_values = latest_metric_values_subquery(&variant_filter, &target_filter);
 
-            format!(
-                r"
-SELECT variant_name, avg(value) as mean, varSampStable(value) as variance, count() as count
+        let query = format!(
+            r"
+SELECT variant_name, avg(latest_value) as mean, varSampStable(latest_value) as variance, count() as count
 FROM (
-    SELECT variant_name, value, id_uint
-    FROM FloatMetricFeedbackByVariant
-    WHERE function_name = {{function_name:String}}
-      AND metric_name = {{metric_name:String}}{variant_filter}
-      AND target_id_uint IN (
-          SELECT toUInt128(inference_id) FROM InferenceTag
-          WHERE function_name = {{function_name:String}}
-            AND key = 'tensorzero::namespace' AND value = '{escaped_namespace}'
-          UNION ALL
-          SELECT DISTINCT episode_id_uint FROM InferenceByEpisodeId
-          WHERE id_uint IN (
-              SELECT toUInt128(inference_id) FROM InferenceTag
-              WHERE function_name = {{function_name:String}}
-                AND key = 'tensorzero::namespace' AND value = '{escaped_namespace}'
-          )
-      ){limit_clause}
-
-    UNION ALL
-
-    SELECT variant_name, toFloat32(value) as value, id_uint
-    FROM BooleanMetricFeedbackByVariant
-    WHERE function_name = {{function_name:String}}
-      AND metric_name = {{metric_name:String}}{variant_filter}
-      AND target_id_uint IN (
-          SELECT toUInt128(inference_id) FROM InferenceTag
-          WHERE function_name = {{function_name:String}}
-            AND key = 'tensorzero::namespace' AND value = '{escaped_namespace}'
-          UNION ALL
-          SELECT DISTINCT episode_id_uint FROM InferenceByEpisodeId
-          WHERE id_uint IN (
-              SELECT toUInt128(inference_id) FROM InferenceTag
-              WHERE function_name = {{function_name:String}}
-                AND key = 'tensorzero::namespace' AND value = '{escaped_namespace}'
-          )
-      ){limit_clause}
+    SELECT variant_name, latest_value, latest_id_uint
+    FROM ({latest_values}){limit_clause}
 )
 GROUP BY variant_name
 FORMAT JSONEachRow"
-            )
-        } else {
-            // Non-namespace query: use pre-aggregated FeedbackByVariantStatistics table
-            // TODO: `max_samples_per_variant` is ignored here because we use pre-aggregated
-            // statistics. This diverges from Postgres, which applies the limit in both paths.
-            // To fix this, the non-namespace path would need to query raw feedback tables
-            // (like the namespace path) when `max_samples_per_variant` is set.
-            format!(
-                r"
-            SELECT
-                variant_name,
-                avgMerge(feedback_mean) as mean,
-                varSampStableMerge(feedback_variance) as variance,
-                sum(count) as count
-            FROM FeedbackByVariantStatistics
-            WHERE function_name = {{function_name:String}} and metric_name = {{metric_name:String}}{variant_filter}
-            GROUP BY variant_name
-            FORMAT JSONEachRow"
-            )
-        };
+        );
 
         let mut params_map = HashMap::new();
         params_map.insert("function_name".to_string(), function_name.to_string());
@@ -824,28 +826,25 @@ FORMAT JSONEachRow"
                 format!(" AND variant_name IN ({})", escaped_names.join(", "))
             }
         };
+        let latest_values = latest_metric_values_subquery(&variant_filter, "");
 
         // Compute cumulative statistics from all historical data
         let query = format!(
             r"
             WITH
                 -- CTE 1: Aggregate ALL historical data into time periods (no time filter)
+                -- Each target's latest value counts once, in the period of its latest feedback.
                 AggregatedFilteredFeedbackByVariantStatistics AS (
                     SELECT
-                        toStartOfInterval(minute, {interval_str}) + {interval_str} AS period_end,
+                        toStartOfInterval(UUIDv7ToDateTime(uint_to_uuid(latest_id_uint)), {interval_str}) + {interval_str} AS period_end,
                         variant_name,
 
-                        -- Apply -MergeState combinator to merge and keep as state for later merging
-                        avgMergeState(feedback_mean) AS merged_mean_state,
-                        varSampStableMergeState(feedback_variance) AS merged_var_state,
-                        sum(count) AS period_count
+                        -- Keep as state for later merging
+                        avgState(latest_value) AS merged_mean_state,
+                        varSampStableState(latest_value) AS merged_var_state,
+                        count() AS period_count
 
-                    FROM FeedbackByVariantStatistics
-
-                    WHERE
-                        function_name = {{function_name:String}}
-                        AND metric_name = {{metric_name:String}}
-                        {variant_filter}
+                    FROM ({latest_values})
 
                     GROUP BY
                         period_end,
@@ -2221,8 +2220,10 @@ mod tests {
         let (query, params) =
             build_metrics_with_feedback_query("test_function", "ChatInference", None);
 
-        // Check that we query from FeedbackByVariantStatistics for boolean/float metrics
-        assert_query_contains(&query, "FROM FeedbackByVariantStatistics");
+        // Check that we count feedback targets, not feedback rows, for boolean/float metrics
+        assert_query_contains(&query, "FROM FloatMetricFeedbackByVariant");
+        assert_query_contains(&query, "FROM BooleanMetricFeedbackByVariant");
+        assert_query_contains(&query, "uniqExact(target_id_uint)");
 
         // Check that we query DemonstrationFeedback for demonstrations
         assert_query_contains(&query, "FROM DemonstrationFeedback");

@@ -176,6 +176,14 @@ pub fn build_internal_non_otel_enabled_routes() -> Router<SwappableAppStateData>
             "/internal/evaluations/run",
             post(super::evaluations::run_evaluation_handler),
         )
+        .route(
+            "/internal/evaluations/run_batch",
+            post(super::evaluations::run_batch_evaluation_handler),
+        )
+        .route(
+            "/internal/evaluations/batch_runs/{evaluation_run_id}",
+            get(super::evaluations::get_batch_evaluation_run_handler),
+        )
         // Workflow evaluation endpoints
         .route(
             "/internal/workflow_evaluations/projects",

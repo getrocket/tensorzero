@@ -544,7 +544,42 @@ pub async fn poll_batch_inference_handler(
         primary_datastore,
     );
 
-    let batch_request = get_batch_request(&database, &path_params).await?;
+    let response = poll_batch_request(&database, &config, http_client, &path_params).await?;
+    Ok(Json(response.filter_by_query(path_params)).into_response())
+}
+
+/// Polls a whole batch started with `start_batch_inference`, the same way
+/// `GET /batch_inference/{batch_id}` does: a pending batch is polled at its model provider (and its
+/// results written if it has completed), a completed batch is read from the database.
+pub async fn poll_batch_inference_by_id(
+    app_state: &AppStateData,
+    batch_id: Uuid,
+) -> Result<PollInferenceResponse, Error> {
+    let database = DelegatingDatabaseConnection::new(
+        app_state.clickhouse_connection_info.clone(),
+        app_state.postgres_connection_info.clone(),
+        app_state.primary_datastore,
+    );
+    let path_params = PollPathParams {
+        batch_id,
+        inference_id: None,
+    };
+    poll_batch_request(
+        &database,
+        &app_state.config,
+        app_state.http_client.clone(),
+        &path_params,
+    )
+    .await
+}
+
+async fn poll_batch_request(
+    database: &DelegatingDatabaseConnection,
+    config: &Config,
+    http_client: TensorzeroHttpClient,
+    path_params: &PollPathParams,
+) -> Result<PollInferenceResponse, Error> {
+    let batch_request = get_batch_request(database, path_params).await?;
     match batch_request.status {
         BatchStatus::Pending => {
             // For now, we don't support dynamic API keys for batch inference
@@ -557,29 +592,21 @@ pub async fn poll_batch_inference_handler(
                 config.gateway.relay.as_ref(),
             )
             .await?;
-            let response = write_poll_batch_inference(
-                &database,
-                &batch_request,
-                response,
-                provider_type,
-                &config,
-            )
-            .await?;
-            Ok(Json(response.filter_by_query(path_params)).into_response())
+            write_poll_batch_inference(database, &batch_request, response, provider_type, config)
+                .await
         }
         BatchStatus::Completed => {
             let function = config.get_function(&batch_request.function_name)?;
             let response = get_completed_batch_inference_response(
-                &database,
+                database,
                 &batch_request,
-                &path_params,
+                path_params,
                 &function,
             )
             .await?;
-            let response = PollInferenceResponse::Completed(response);
-            Ok(Json(response.filter_by_query(path_params)).into_response())
+            Ok(PollInferenceResponse::Completed(response))
         }
-        BatchStatus::Failed => Ok(Json(PollInferenceResponse::Failed).into_response()),
+        BatchStatus::Failed => Ok(PollInferenceResponse::Failed),
     }
 }
 

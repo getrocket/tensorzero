@@ -24,6 +24,7 @@ pub use crate::db::BatchWriterHandle;
 pub use clickhouse_client::ClickHouseClient;
 pub use table_name::TableName;
 
+pub mod batch_evaluation_runs;
 mod batch_inference;
 mod batching;
 mod cache_queries;

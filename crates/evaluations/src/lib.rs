@@ -56,6 +56,7 @@ use tokio::{
 use tracing::{debug, error, info, instrument};
 use uuid::Uuid;
 
+pub mod batch;
 pub mod cli;
 pub mod evaluators;
 pub mod helpers;
@@ -624,66 +625,15 @@ pub async fn run_evaluation_core_streaming(
         "Function and evaluators configured"
     );
 
-    // Validate that exactly one of dataset_name or datapoint_ids is provided
-    if args.dataset_name.is_some() && !datapoint_ids.is_empty() {
-        bail!(
-            "Cannot provide both `dataset_name` and `datapoint_ids`. Please specify one or the other."
-        );
-    }
-    if args.dataset_name.is_none() && datapoint_ids.is_empty() {
-        bail!("Must provide either `dataset_name` or `datapoint_ids`.");
-    }
-
-    // Validate that max_datapoints is not used with datapoint_ids
-    if !datapoint_ids.is_empty() && max_datapoints.is_some() {
-        bail!(
-            "Cannot provide both `datapoint_ids` and `max_datapoints`. `max_datapoints` can only be used with `dataset_name`."
-        );
-    }
-
-    info!("Loading datapoints");
-    let dataset = if let Some(dataset_name) = &args.dataset_name {
-        // Load from dataset
-        let request = ListDatapointsRequest {
-            function_name: Some(args.function_name.clone()),
-            limit: max_datapoints.or(Some(u32::MAX)), // Use u32::MAX when no limit specified, since otherwise ListDatapointsRequest defaults to 20
-            offset: Some(0),
-            ..Default::default()
-        };
-        list_datapoints(clients.db.as_ref(), dataset_name.clone(), request)
-            .await?
-            .datapoints
-    } else {
-        // Load by IDs
-        let request = GetDatapointsRequest {
-            ids: datapoint_ids.clone(),
-        };
-        get_datapoints(clients.db.as_ref(), /*dataset_name=*/ None, request)
-            .await?
-            .datapoints
-    };
-    info!(
-        dataset_size = dataset.len(),
-        "Datapoints loaded successfully"
-    );
-    // Get dataset name when datapoint_ids are passed. Error if the datapoints don't all belong to the same dataset.
-    let dataset_name = Arc::new(match args.dataset_name.clone() {
-        Some(name) => name,
-        None => {
-            // Derive dataset_name from the loaded datapoints
-            let mut dataset_names = dataset.iter().map(|dp| dp.dataset_name());
-            let first = dataset_names
-                .next()
-                .ok_or_else(|| anyhow!("No datapoints found for the provided `datapoint_ids`"))?;
-            if let Some(mismatched) = dataset_names.find(|name| *name != first) {
-                bail!(
-                    "All datapoints must belong to the same dataset when using `datapoint_ids`, \
-                     but found datapoints from both `{first}` and `{mismatched}`"
-                );
-            }
-            first.to_string()
-        }
-    });
+    let (dataset, dataset_name) = load_datapoints(
+        clients.db.as_ref(),
+        &args.function_name,
+        args.dataset_name.clone(),
+        datapoint_ids,
+        max_datapoints,
+    )
+    .await?;
+    let dataset_name = Arc::new(dataset_name);
     // For the evaluation run stored in the database, auto-generate a name if not provided
     // This serves as a human-readable evaluation name.
     let human_readable_evaluation_name = args
@@ -809,6 +759,103 @@ pub async fn run_evaluation_core_streaming(
         evaluators: args.evaluators,
         batcher_join_handles,
     })
+}
+
+/// Loads the datapoints of an evaluation: the datapoints of `function_name` in `dataset_name`
+/// (at most `max_datapoints`), or the datapoints with `datapoint_ids`. Exactly one of
+/// `dataset_name` and `datapoint_ids` must be given. Returns the datapoints and their dataset name;
+/// datapoints loaded by id must all belong to one dataset.
+pub(crate) async fn load_datapoints(
+    db: &dyn DelegatingDatabaseQueries,
+    function_name: &str,
+    dataset_name: Option<String>,
+    datapoint_ids: Vec<Uuid>,
+    max_datapoints: Option<u32>,
+) -> Result<(Vec<Datapoint>, String)> {
+    if dataset_name.is_some() && !datapoint_ids.is_empty() {
+        bail!(
+            "Cannot provide both `dataset_name` and `datapoint_ids`. Please specify one or the other."
+        );
+    }
+    if dataset_name.is_none() && datapoint_ids.is_empty() {
+        bail!("Must provide either `dataset_name` or `datapoint_ids`.");
+    }
+    if !datapoint_ids.is_empty() && max_datapoints.is_some() {
+        bail!(
+            "Cannot provide both `datapoint_ids` and `max_datapoints`. `max_datapoints` can only be used with `dataset_name`."
+        );
+    }
+
+    info!("Loading datapoints");
+    let dataset = if let Some(dataset_name) = &dataset_name {
+        let request = ListDatapointsRequest {
+            function_name: Some(function_name.to_string()),
+            limit: max_datapoints.or(Some(u32::MAX)), // Use u32::MAX when no limit specified, since otherwise ListDatapointsRequest defaults to 20
+            offset: Some(0),
+            ..Default::default()
+        };
+        list_datapoints(db, dataset_name.clone(), request)
+            .await?
+            .datapoints
+    } else {
+        let request = GetDatapointsRequest { ids: datapoint_ids };
+        get_datapoints(db, /*dataset_name=*/ None, request)
+            .await?
+            .datapoints
+    };
+    info!(
+        dataset_size = dataset.len(),
+        "Datapoints loaded successfully"
+    );
+
+    let dataset_name = match dataset_name {
+        Some(name) => name,
+        None => {
+            let mut dataset_names = dataset.iter().map(|dp| dp.dataset_name());
+            let first = dataset_names
+                .next()
+                .ok_or_else(|| anyhow!("No datapoints found for the provided `datapoint_ids`"))?;
+            if let Some(mismatched) = dataset_names.find(|name| *name != first) {
+                bail!(
+                    "All datapoints must belong to the same dataset when using `datapoint_ids`, \
+                     but found datapoints from both `{first}` and `{mismatched}`"
+                );
+            }
+            first.to_string()
+        }
+    };
+    Ok((dataset, dataset_name))
+}
+
+/// The output schema to send with a datapoint's inference: the datapoint's own schema when it
+/// differs from the function's, otherwise `None` (the function's schema applies).
+pub(crate) fn datapoint_output_schema<'a>(
+    datapoint: &'a Datapoint,
+    function_config: &EvaluationFunctionConfig,
+) -> Result<Option<&'a serde_json::Value>> {
+    match (datapoint.output_schema(), function_config) {
+        (
+            Some(output_schema),
+            EvaluationFunctionConfig::Json {
+                output_schema: fn_schema,
+            },
+        ) => {
+            if output_schema == &fn_schema.value {
+                debug!("Output schema matches function schema, using function default");
+                Ok(None)
+            } else {
+                debug!("Custom output schema provided");
+                Ok(Some(output_schema))
+            }
+        }
+        (Some(_), EvaluationFunctionConfig::Chat) => {
+            Err(anyhow!("Chat function does not support output schema"))
+        }
+        (None, _) => {
+            debug!("No output schema specified");
+            Ok(None)
+        }
+    }
 }
 
 /// Resolves cutoff thresholds for pass/fail checks during migration.
@@ -964,30 +1011,7 @@ async fn infer_datapoint(params: InferDatapointParams<'_>) -> Result<InferenceRe
         }
     };
     debug!("Processing output schema");
-    let output_schema = match (datapoint.output_schema(), function_config) {
-        // If the datapoint has an output schema, use it only in the case where it is not the same as the output schema of the function
-        (
-            Some(output_schema),
-            EvaluationFunctionConfig::Json {
-                output_schema: fn_schema,
-            },
-        ) => {
-            if output_schema == &fn_schema.value {
-                debug!("Output schema matches function schema, using function default");
-                None
-            } else {
-                debug!("Custom output schema provided");
-                Some(output_schema)
-            }
-        }
-        (Some(_), EvaluationFunctionConfig::Chat) => {
-            return Err(anyhow!("Chat function does not support output schema"));
-        }
-        (None, _) => {
-            debug!("No output schema specified");
-            None
-        }
-    };
+    let output_schema = datapoint_output_schema(datapoint, function_config)?;
     // Create internal tags for this evaluation inference
     let mut internal_tags = HashMap::from([
         (

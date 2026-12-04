@@ -12,6 +12,7 @@ import type {
   ApplyConfigTomlRequest,
   ApplyConfigTomlResponse,
   AutopilotStatusResponse,
+  BatchEvaluationRunStatusResponse,
   CacheEnabledMode,
   CloneDatapointsResponse,
   CountFeedbackByTargetIdResponse,
@@ -80,6 +81,7 @@ import type {
   ListWorkflowEvaluationRunsResponse,
   MetricsWithFeedbackResponse,
   RunEvaluationRequest,
+  StartBatchEvaluationOutput,
   SearchEvaluationRunsResponse,
   SearchWorkflowEvaluationRunsResponse,
   StatusResponse,
@@ -1960,6 +1962,47 @@ export class TensorZeroClient extends BaseTensorZeroClient {
       this.handleHttpError({ message, response });
     }
     return (await response.json()) as OptimizationJobInfo;
+  }
+
+  /**
+   * Starts an evaluation whose inferences go through one provider batch.
+   * The gateway scores the run once the batch completes; `concurrency`,
+   * `inference_cache` and `precision_targets` do not apply.
+   * @param request - The evaluation to run
+   * @returns The evaluation run id, batch id and number of datapoints
+   * @throws Error if the request fails
+   */
+  async runBatchEvaluation(
+    request: RunEvaluationRequest,
+  ): Promise<StartBatchEvaluationOutput> {
+    const response = await this.fetch("/internal/evaluations/run_batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return (await response.json()) as StartBatchEvaluationOutput;
+  }
+
+  /**
+   * Gets the status of a batch evaluation run.
+   * @param evaluationRunId - The evaluation run UUID
+   * @returns The run's status, or null when the run is not a batch run
+   * @throws Error if the request fails
+   */
+  async getBatchEvaluationRun(
+    evaluationRunId: string,
+  ): Promise<BatchEvaluationRunStatusResponse | null> {
+    const endpoint = `/internal/evaluations/batch_runs/${encodeURIComponent(evaluationRunId)}`;
+    const response = await this.fetch(endpoint, { method: "GET" });
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return (await response.json()) as BatchEvaluationRunStatusResponse | null;
   }
 
   /**

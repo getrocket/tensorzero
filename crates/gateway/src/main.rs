@@ -20,8 +20,10 @@ use tracing::Level;
 
 use autopilot_worker::{AutopilotWorkerConfig, AutopilotWorkerHandle, spawn_autopilot_worker};
 use durable_tools::{EmbeddedClient, WorkerOptions};
+use evaluations::batch::score_pending_batch_evaluations;
 use tensorzero_auth::constants::{DEFAULT_ORGANIZATION, DEFAULT_WORKSPACE};
 use tensorzero_core::config::{Config, ConfigFileGlob, unwritten::UnwrittenConfig};
+use tensorzero_core::db::clickhouse::clickhouse_client::ClickHouseClientType;
 use tensorzero_core::db::clickhouse::migration_manager::manual_run_clickhouse_migrations;
 use tensorzero_core::db::delegating_connection::PrimaryDatastore;
 use tensorzero_core::db::postgres::postgres_setup::{
@@ -35,6 +37,12 @@ use tensorzero_core::error::{self, Error, ErrorDetails, IMPOSSIBLE_ERROR_MESSAGE
 use tensorzero_core::feature_flags;
 use tensorzero_core::observability;
 use tensorzero_core::utils::gateway;
+#[expect(
+    clippy::disallowed_types,
+    reason = "the batch evaluation poller loads the latest config on every tick"
+)]
+use tensorzero_core::utils::gateway::SwappableAppStateData;
+use tokio_util::sync::CancellationToken;
 
 mod cli;
 mod router;
@@ -326,6 +334,38 @@ async fn handle_disable_api_key(public_id: &str) -> Result<(), Box<dyn std::erro
     tracing::info!("Deleted API key {public_id} at {disabled_time}");
 
     Ok(())
+}
+
+const BATCH_EVALUATION_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Scores pending batch evaluation runs every `BATCH_EVALUATION_POLL_INTERVAL` until shutdown.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the poller loads the latest config on every tick"
+)]
+async fn run_batch_evaluation_poller(
+    app_state: SwappableAppStateData,
+    shutdown_token: CancellationToken,
+) {
+    let mut interval = tokio::time::interval(BATCH_EVALUATION_POLL_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown_token.cancelled() => return,
+            _ = interval.tick() => {}
+        }
+        // A run interrupted by shutdown stays pending and is scored again on the next start.
+        tokio::select! {
+            biased;
+            () = shutdown_token.cancelled() => return,
+            result = score_pending_batch_evaluations(app_state.load_latest()) => {
+                if let Err(e) = result {
+                    tracing::error!("Failed to score pending batch evaluation runs: {e}");
+                }
+            }
+        }
+    }
 }
 
 async fn validate_postgres_extensions_for_postgres_primary(
@@ -664,6 +704,21 @@ async fn run() -> Result<(), ExitCode> {
     let actual_bind_address = listener
         .local_addr()
         .log_err_pretty("Failed to get bind address from listener")?;
+
+    // Score batch evaluation runs once their batches complete
+    if gateway_handle
+        .app_state
+        .clickhouse_connection_info()
+        .client_type()
+        != ClickHouseClientType::Disabled
+    {
+        let app_state = gateway_handle.app_state.clone();
+        let token = gateway_handle.app_state.shutdown_token.clone();
+        gateway_handle
+            .app_state
+            .deferred_tasks
+            .spawn(async move { run_batch_evaluation_poller(app_state, token).await });
+    }
 
     // Print the bind address
     tracing::info!("TensorZero Gateway is listening on {actual_bind_address}");

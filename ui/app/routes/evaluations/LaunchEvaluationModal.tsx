@@ -3,6 +3,7 @@ import { useFetcher, Link } from "react-router";
 import { Check, ChevronsUpDown } from "lucide-react";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
+import { Switch } from "~/components/ui/switch";
 import {
   Dialog,
   DialogBody,
@@ -76,6 +77,9 @@ function EvaluationForm({
   );
   const [selectedVariantName, setSelectedVariantName] = useState<string | null>(
     initialFormState?.variant_name ?? null,
+  );
+  const [batchMode, setBatchMode] = useState<boolean>(
+    initialFormState?.batch_mode ?? false,
   );
   const [concurrencyLimit, setConcurrencyLimit] = useState<string>(
     initialFormState?.concurrency_limit ?? "5",
@@ -233,9 +237,9 @@ function EvaluationForm({
     count !== null &&
     count > 0 &&
     inferenceCache !== null &&
-    concurrencyLimit !== "" &&
     isMaxDatapointsValid &&
-    arePrecisionTargetsValid;
+    // Batch runs ignore concurrency and precision targets, and their inputs are hidden.
+    (batchMode || (concurrencyLimit !== "" && arePrecisionTargetsValid));
 
   return (
     <fetcher.Form
@@ -410,29 +414,58 @@ function EvaluationForm({
         disabled={!currentFunctionName}
         ariaLabel="Select variant"
       />
-      <div className="mt-4">
-        <div className="mb-1 flex items-center gap-1.5">
-          <label htmlFor="concurrency_limit" className="text-sm font-medium">
-            Concurrency
+      <div className="mt-4 flex items-center justify-between">
+        <div className="flex items-center gap-1.5">
+          <label htmlFor="batch_mode" className="text-sm font-medium">
+            Batch Inference
           </label>
           <HelpTooltip>
-            The number of datapoints to evaluate in parallel. Increasing this
-            value can speed up the evaluation run, but may trigger rate limiting
-            from model providers.
+            Run every inference through the model provider&apos;s batch API.
+            Results are scored when the batch completes, which can take up to a
+            day.
           </HelpTooltip>
         </div>
-        <input
-          type="number"
-          id="concurrency_limit"
-          name="concurrency_limit"
-          data-testid="concurrency-limit"
-          min="1"
-          value={concurrencyLimit}
-          onChange={(e) => setConcurrencyLimit(e.target.value)}
-          className="border-input bg-background w-full rounded-md border px-3 py-2 text-sm"
-          required
+        <Switch
+          id="batch_mode"
+          checked={batchMode}
+          onCheckedChange={setBatchMode}
         />
       </div>
+      <input type="hidden" name="batch_mode" value={String(batchMode)} />
+      {batchMode ? (
+        <input
+          type="hidden"
+          name="concurrency_limit"
+          // Unused by batch runs, but the form requires a positive integer.
+          value={
+            Number.parseInt(concurrencyLimit, 10) > 0 ? concurrencyLimit : "1"
+          }
+        />
+      ) : (
+        <div className="mt-4">
+          <div className="mb-1 flex items-center gap-1.5">
+            <label htmlFor="concurrency_limit" className="text-sm font-medium">
+              Concurrency
+            </label>
+            <HelpTooltip>
+              The number of datapoints to evaluate in parallel. Increasing this
+              value can speed up the evaluation run, but may trigger rate
+              limiting from model providers.
+            </HelpTooltip>
+          </div>
+          <input
+            type="number"
+            id="concurrency_limit"
+            name="concurrency_limit"
+            data-testid="concurrency-limit"
+            min="1"
+            value={concurrencyLimit}
+            onChange={(e) => setConcurrencyLimit(e.target.value)}
+            className="border-input bg-background w-full rounded-md border px-3 py-2 text-sm"
+            required
+          />
+        </div>
+      )}
       <div className="mt-4">
         <div className="mb-2 flex items-center gap-1.5">
           <label htmlFor="max_datapoints" className="text-sm font-medium">
@@ -462,15 +495,17 @@ function EvaluationForm({
         )}
       </div>
       <div className="mt-4">
-        <AdvancedParametersAccordion
-          inferenceCache={inferenceCache}
-          setInferenceCache={setInferenceCache}
-          precisionTargets={precisionTargets}
-          setPrecisionTargets={setPrecisionTargets}
-          arePrecisionTargetsValid={arePrecisionTargetsValid}
-          evaluatorNames={evaluatorNames}
-          defaultOpen={inferenceCache !== "on"}
-        />
+        {!batchMode && (
+          <AdvancedParametersAccordion
+            inferenceCache={inferenceCache}
+            setInferenceCache={setInferenceCache}
+            precisionTargets={precisionTargets}
+            setPrecisionTargets={setPrecisionTargets}
+            arePrecisionTargetsValid={arePrecisionTargetsValid}
+            evaluatorNames={evaluatorNames}
+            defaultOpen={inferenceCache !== "on"}
+          />
+        )}
         <input type="hidden" name="inference_cache" value={inferenceCache} />
         <input
           type="hidden"
@@ -481,7 +516,7 @@ function EvaluationForm({
             // once both sides of its 95% confidence interval are within the specified
             // threshold of the mean. Only positive values are submitted: setting to 0.0
             // disables adaptive stopping for that evaluator.
-            Object.keys(precisionTargets).length > 0
+            !batchMode && Object.keys(precisionTargets).length > 0
               ? JSON.stringify(
                   Object.fromEntries(
                     Object.entries(precisionTargets)
@@ -547,6 +582,7 @@ type LaunchMode = "evaluations-legacy" | "evaluators";
 
 interface EvaluationsFormValues {
   launch_mode: LaunchMode;
+  batch_mode: boolean;
   dataset_name: string | null;
   evaluation_name: string | null;
   function_name: string | null;
@@ -693,6 +729,8 @@ function getFromLocalStorage() {
   } else if (!Array.isArray(data.evaluator_names)) {
     data.evaluator_names = [];
   }
+
+  data.batch_mode = data.batch_mode === "true";
 
   if (
     data.launch_mode !== "evaluations-legacy" &&

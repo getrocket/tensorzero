@@ -17,7 +17,9 @@ import { Suspense, useState } from "react";
 import { EvaluationsActions } from "./EvaluationsActions";
 import LaunchEvaluationModal from "./LaunchEvaluationModal";
 import {
+  type EvaluationFormData,
   parseEvaluationFormData,
+  runBatchEvaluation,
   runEvaluation,
 } from "~/utils/evaluations.server";
 import { toEvaluationRunsUrl } from "~/utils/urls";
@@ -144,6 +146,7 @@ export async function action({ request }: Route.ActionArgs) {
   const formData = await request.formData();
   const evaluationFormData = parseEvaluationFormData({
     launch_mode: formData.get("launch_mode"),
+    batch_mode: formData.get("batch_mode"),
     evaluation_name: formData.get("evaluation_name"),
     function_name: formData.get("function_name"),
     evaluator_names: formData.get("evaluator_names"),
@@ -161,8 +164,9 @@ export async function action({ request }: Route.ActionArgs) {
 
   let evaluation_start_info;
   try {
-    evaluation_start_info =
-      evaluationFormData.launch_mode === "evaluations-legacy"
+    evaluation_start_info = evaluationFormData.batch_mode
+      ? await startBatchEvaluation(evaluationFormData)
+      : evaluationFormData.launch_mode === "evaluations-legacy"
         ? await runEvaluation({
             launchMode: "evaluations-legacy",
             evaluationName: evaluationFormData.evaluation_name,
@@ -191,6 +195,25 @@ export async function action({ request }: Route.ActionArgs) {
     });
   }
   return redirect(toEvaluationRunsUrl(evaluation_start_info.evaluation_run_id));
+}
+
+function startBatchEvaluation(formData: EvaluationFormData) {
+  return formData.launch_mode === "evaluations-legacy"
+    ? runBatchEvaluation({
+        launchMode: "evaluations-legacy",
+        evaluationName: formData.evaluation_name,
+        datasetName: formData.dataset_name,
+        variantName: formData.variant_name,
+        maxDatapoints: formData.max_datapoints,
+      })
+    : runBatchEvaluation({
+        launchMode: "evaluators",
+        functionName: formData.function_name,
+        evaluatorNames: formData.evaluator_names,
+        datasetName: formData.dataset_name,
+        variantName: formData.variant_name,
+        maxDatapoints: formData.max_datapoints,
+      });
 }
 
 function EvaluationsContent({
