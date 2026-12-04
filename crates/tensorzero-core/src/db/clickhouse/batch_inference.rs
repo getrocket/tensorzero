@@ -8,6 +8,8 @@ use crate::db::clickhouse::{ClickHouseConnectionInfo, TableName};
 use crate::error::{Error, ErrorDetails};
 use crate::inference::types::batch::{BatchModelInferenceRow, BatchRequestRow};
 
+const BATCH_MODEL_INFERENCE_ID_CHUNK_SIZE: usize = 1000;
+
 #[async_trait]
 impl BatchInferenceQueries for ClickHouseConnectionInfo {
     async fn get_batch_request(
@@ -94,42 +96,42 @@ impl BatchInferenceQueries for ClickHouseConnectionInfo {
         batch_id: Uuid,
         inference_ids: &[Uuid],
     ) -> Result<Vec<BatchModelInferenceRow<'static>>, Error> {
-        if inference_ids.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // Build the inference_ids array for the parameterized query
-        let inference_ids_str: String = inference_ids
-            .iter()
-            .map(|id| format!("'{id}'"))
-            .collect::<Vec<_>>()
-            .join(",");
-
-        let sql = format!(
-            r"SELECT * FROM BatchModelInference
-            WHERE batch_id = {{batch_id:UUID}}
-            AND inference_id IN ({inference_ids_str})
-            FORMAT JSONEachRow"
-        );
-
         let batch_id_str = batch_id.to_string();
         let mut params = HashMap::new();
         params.insert("batch_id", batch_id_str.as_str());
 
-        let response = self.run_query_synchronous(sql, &params).await?;
+        // The ids are inlined into the query, so a whole batch is read in chunks that stay under
+        // ClickHouse's `max_query_size`.
+        let mut rows = Vec::with_capacity(inference_ids.len());
+        for chunk in inference_ids.chunks(BATCH_MODEL_INFERENCE_ID_CHUNK_SIZE) {
+            let inference_ids_str: String = chunk
+                .iter()
+                .map(|id| format!("'{id}'"))
+                .collect::<Vec<_>>()
+                .join(",");
 
-        response
-            .response
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                serde_json::from_str::<BatchModelInferenceRow>(line).map_err(|e| {
-                    Error::new(ErrorDetails::Serialization {
-                        message: format!("Failed to deserialize batch model inference row: {e}"),
-                    })
-                })
-            })
-            .collect()
+            let sql = format!(
+                r"SELECT * FROM BatchModelInference
+                WHERE batch_id = {{batch_id:UUID}}
+                AND inference_id IN ({inference_ids_str})
+                FORMAT JSONEachRow"
+            );
+
+            let response = self.run_query_synchronous(sql, &params).await?;
+
+            for line in response.response.lines().filter(|line| !line.is_empty()) {
+                rows.push(
+                    serde_json::from_str::<BatchModelInferenceRow>(line).map_err(|e| {
+                        Error::new(ErrorDetails::Serialization {
+                            message: format!(
+                                "Failed to deserialize batch model inference row: {e}"
+                            ),
+                        })
+                    })?,
+                );
+            }
+        }
+        Ok(rows)
     }
 
     async fn get_completed_chat_batch_inferences(

@@ -2,10 +2,11 @@
 //!
 //! [`start_batch_evaluation`] submits one batch with an inference for every datapoint and records
 //! the run as pending in `BatchEvaluationRun`. [`score_batch_evaluation`] polls the batch; once it
-//! has completed and its inferences are readable from the database, it runs the evaluators on each
-//! inference, sends their feedback like a live evaluation does, and records the run as completed,
-//! or as failed if any datapoint could not be scored.
+//! has completed and its inferences are readable from the database, it runs each evaluator that
+//! has no feedback yet on each inference, sends its feedback like a live evaluation does, and
+//! records the run as completed, or as failed if any datapoint could not be scored.
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
@@ -33,7 +34,10 @@ use tensorzero_core::endpoints::datasets::v1::get_datapoints;
 use tensorzero_core::endpoints::datasets::v1::types::GetDatapointsRequest;
 use tensorzero_core::endpoints::stored_inferences::v1::get_inferences;
 use tensorzero_core::endpoints::stored_inferences::v1::types::GetInferencesRequest;
-use tensorzero_core::evaluations::{EvaluationFunctionConfig, EvaluatorConfig};
+use tensorzero_core::evaluations::{
+    EvaluationFunctionConfig, EvaluatorConfig, get_evaluator_metric_name,
+    get_function_evaluator_metric_name,
+};
 use tensorzero_core::function::FunctionConfigType;
 use tensorzero_core::inference::types::InputExt;
 use tensorzero_core::tool::BatchDynamicToolParams;
@@ -289,11 +293,29 @@ pub async fn start_batch_evaluation(
 
 /// Polls a pending batch evaluation run's batch and scores the run once the batch has completed.
 /// Returns the run's status afterward. A run whose batch is still pending, or whose completed
-/// inferences cannot be read from the database yet, is left pending.
+/// inferences cannot be read from the database yet, is left pending. A run whose config no longer
+/// loads, or whose function is no longer configured, fails.
 pub async fn score_batch_evaluation(
     app_state: ResolvedAppStateData,
     run: BatchEvaluationRunRow,
 ) -> Result<BatchEvaluationRunStatus> {
+    let run_config: BatchEvaluationRunConfig = match serde_json::from_str(&run.run_config) {
+        Ok(run_config) => run_config,
+        Err(e) => {
+            let message = format!("The run's config can no longer be read: {e}");
+            return finish_run(&app_state, run, BatchEvaluationRunStatus::Failed, message).await;
+        }
+    };
+    if let Err(e) = app_state.config.get_function(&run_config.function_name) {
+        return finish_run(
+            &app_state,
+            run,
+            BatchEvaluationRunStatus::Failed,
+            e.to_string(),
+        )
+        .await;
+    }
+
     let completed = match poll_batch_inference_by_id(&app_state, run.batch_id).await? {
         PollInferenceResponse::Pending => return Ok(BatchEvaluationRunStatus::Pending),
         PollInferenceResponse::Failed => {
@@ -302,8 +324,6 @@ pub async fn score_batch_evaluation(
         }
         PollInferenceResponse::Completed(completed) => completed,
     };
-
-    let run_config: BatchEvaluationRunConfig = serde_json::from_str(&run.run_config)?;
 
     // The poll that completes a batch writes its inferences, possibly through the batched writer.
     // Feedback is only accepted for inferences the database returns, so score once they all are.
@@ -371,7 +391,26 @@ pub async fn score_batch_evaluation(
         .map(|response| (response.inference_id(), response))
         .collect();
 
-    let evaluators = Arc::new(run_config.evaluators);
+    // Each datapoint is checked right before it is scored, so feedback already written by an
+    // earlier attempt (one interrupted by a shutdown, or one whose final status write failed) or by
+    // another gateway scoring the same run is not scored again.
+    let metric_names: HashMap<String, String> = run_config
+        .evaluators
+        .keys()
+        .map(|evaluator_name| {
+            let metric_name = match &run_config.evaluation_name {
+                Some(evaluation_name) => get_evaluator_metric_name(evaluation_name, evaluator_name),
+                None => {
+                    get_function_evaluator_metric_name(&run_config.function_name, evaluator_name)
+                }
+            };
+            (evaluator_name.clone(), metric_name)
+        })
+        .collect();
+    let all_metric_names: Vec<String> = metric_names.values().cloned().collect();
+    let clickhouse = &app_state.clickhouse_connection_info;
+
+    let evaluators = run_config.evaluators;
     let evaluation_name = run_config.evaluation_name.map(Arc::new);
     let function_name = Arc::new(run_config.function_name);
     let cancellation_tokens = CancellationTokens::default();
@@ -391,17 +430,39 @@ pub async fn score_batch_evaluation(
         };
         work.push((datapoint.clone(), response));
     }
+    // Each attempt scores the datapoints in its own random order, so gateways scoring the same run
+    // at once collide only on the datapoints both happen to start together, not in lockstep.
+    let order = RandomState::new();
+    work.sort_by_cached_key(|(_, response)| order.hash_one(response.inference_id()));
 
     let results: Vec<Result<()>> = stream::iter(work)
         .map(|(datapoint, response)| {
             let clients = clients.clone();
             let executor = executor.clone();
-            let evaluators = evaluators.clone();
             let evaluation_name = evaluation_name.clone();
             let function_name = function_name.clone();
             let cancellation_tokens = &cancellation_tokens;
+            let evaluators = &evaluators;
+            let metric_names = &metric_names;
+            let all_metric_names = &all_metric_names;
             async move {
                 let datapoint_id = datapoint.id();
+                let inference_id = response.inference_id();
+                let scored = clickhouse
+                    .get_metric_feedback_targets(&[inference_id], all_metric_names)
+                    .await
+                    .map_err(|e| anyhow!("datapoint `{datapoint_id}`: {e}"))?;
+                let unscored: HashMap<String, EvaluatorConfig> = evaluators
+                    .iter()
+                    .filter(|(evaluator_name, _)| {
+                        !scored.contains(&(inference_id, metric_names[*evaluator_name].clone()))
+                    })
+                    .map(|(evaluator_name, config)| (evaluator_name.clone(), config.clone()))
+                    .collect();
+                if unscored.is_empty() {
+                    return Ok(());
+                }
+                let evaluators = Arc::new(unscored);
                 let input = Arc::new(
                     datapoint_input(&datapoint, executor)
                         .await

@@ -532,7 +532,11 @@ function EvaluationForm({
         />
       </div>
       <DialogFooter>
-        <Button className="mt-2" type="submit" disabled={!isFormValid}>
+        <Button
+          className="mt-2"
+          type="submit"
+          disabled={!isFormValid || fetcher.state !== "idle"}
+        >
           Launch
         </Button>
       </DialogFooter>

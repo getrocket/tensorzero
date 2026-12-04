@@ -1,10 +1,12 @@
 //! Inference evaluation runs whose inferences go through a provider batch (`BatchEvaluationRun`).
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::db::clickhouse::{ClickHouseConnectionInfo, Rows, TableName};
+use crate::db::clickhouse::{
+    ClickHouseConnectionInfo, Rows, TableName, escape_string_for_clickhouse_literal,
+};
 use crate::error::{Error, ErrorDetails};
 
 #[derive(ts_rs::TS, Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -31,6 +33,16 @@ pub struct BatchEvaluationRunRow {
     pub run_config: String,
     pub datapoint_ids: Vec<Uuid>,
     pub inference_ids: Vec<Uuid>,
+}
+
+/// How many target ids are looked up per query. The ids are inlined into the query text, which
+/// ClickHouse caps at `max_query_size` (256 KiB by default).
+const TARGET_ID_CHUNK_SIZE: usize = 1000;
+
+#[derive(Deserialize)]
+struct MetricFeedbackTarget {
+    target_id: Uuid,
+    metric_name: String,
 }
 
 const SELECT_COLUMNS: &str =
@@ -77,6 +89,55 @@ impl ClickHouseConnectionInfo {
                 .await?
                 .response,
         )
+    }
+
+    /// Returns the `(target_id, metric_name)` pairs, out of `target_ids` and `metric_names`, that
+    /// have boolean or float feedback.
+    pub async fn get_metric_feedback_targets(
+        &self,
+        target_ids: &[Uuid],
+        metric_names: &[String],
+    ) -> Result<HashSet<(Uuid, String)>, Error> {
+        let mut targets = HashSet::new();
+        if metric_names.is_empty() {
+            return Ok(targets);
+        }
+        let metric_names = format!(
+            "[{}]",
+            metric_names
+                .iter()
+                .map(|name| format!("'{}'", escape_string_for_clickhouse_literal(name)))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let params = HashMap::from([("metric_names", metric_names.as_str())]);
+        for chunk in target_ids.chunks(TARGET_ID_CHUNK_SIZE) {
+            let ids = chunk
+                .iter()
+                .map(|id| format!("'{id}'"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let query = format!(
+                "SELECT DISTINCT target_id, metric_name FROM BooleanMetricFeedbackByTargetId \
+                 WHERE target_id IN ({ids}) \
+                 AND metric_name IN ({{metric_names:Array(String)}}) \
+                 UNION ALL \
+                 SELECT DISTINCT target_id, metric_name FROM FloatMetricFeedbackByTargetId \
+                 WHERE target_id IN ({ids}) \
+                 AND metric_name IN ({{metric_names:Array(String)}}) \
+                 FORMAT JSONEachRow"
+            );
+            let response = self.run_query_synchronous(query, &params).await?.response;
+            for line in response.lines().filter(|line| !line.trim().is_empty()) {
+                let target: MetricFeedbackTarget = serde_json::from_str(line).map_err(|e| {
+                    Error::new(ErrorDetails::ClickHouseDeserialization {
+                        message: format!("Failed to deserialize metric feedback target: {e}"),
+                    })
+                })?;
+                targets.insert((target.target_id, target.metric_name));
+            }
+        }
+        Ok(targets)
     }
 }
 
