@@ -206,10 +206,14 @@ mod imp {
         // Pass evaluator data as a string endowment rather than inlining it
         // into source so SES source transforms never scan datapoint contents
         // and `harden()` does not deep-freeze the parsed parameter objects.
+        // Reject non-finite numbers before `JSON.stringify`, which turns `NaN`
+        // and `Infinity` into `"null"` (otherwise indistinguishable from `null`).
         let wrapper_code = format!(
             "{user_code}\n\n\
              const __t0_params: EvaluatorParams = JSON.parse({EVALUATOR_PARAMS_JSON_GLOBAL});\n\
              const __t0_result = await tensorzero_evaluator(__t0_params);\n\
+             if (typeof __t0_result === 'number' && !Number.isFinite(__t0_result)) \
+             throw new Error('tensorzero_evaluator returned a non-finite number');\n\
              FINAL(JSON.stringify(__t0_result));\n",
             user_code = config.typescript_code,
         );
@@ -269,41 +273,42 @@ mod imp {
         result: Option<String>,
         output_type: TypescriptJudgeOutputType,
     ) -> Result<Option<Value>> {
-        match result {
-            Some(value_str) => {
-                let parsed: serde_json::Value = serde_json::from_str(&value_str)
-                    .map_err(|e| anyhow::anyhow!("Failed to parse evaluator result: {e}"))?;
+        let Some(value_str) = result else {
+            return Err(anyhow::anyhow!(
+                "TypeScript evaluator did not return a result (FINAL() was not called)"
+            ));
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&value_str)
+            .map_err(|e| anyhow::anyhow!("Failed to parse evaluator result: {e}"))?;
 
-                match output_type {
-                    TypescriptJudgeOutputType::Boolean => {
-                        if let Some(b) = parsed.as_bool() {
-                            Ok(Some(Value::Bool(b)))
-                        } else {
-                            Err(anyhow::anyhow!(
-                                "TypeScript evaluator returned `{parsed}`, but `output_type` is `boolean`"
-                            ))
-                        }
-                    }
-                    TypescriptJudgeOutputType::Float => {
-                        if let Some(n) = parsed.as_f64() {
-                            Ok(Some(Value::Number(
-                                serde_json::Number::from_f64(n).ok_or_else(|| {
-                                    anyhow::anyhow!(
-                                        "TypeScript evaluator returned non-finite float: {n}"
-                                    )
-                                })?,
-                            )))
-                        } else {
-                            Err(anyhow::anyhow!(
-                                "TypeScript evaluator returned `{parsed}`, but `output_type` is `float`"
-                            ))
-                        }
-                    }
+        // `null` indicates the evaluator does not apply to this datapoint.
+        if parsed.is_null() {
+            return Ok(None);
+        }
+
+        match output_type {
+            TypescriptJudgeOutputType::Boolean => {
+                if let Some(b) = parsed.as_bool() {
+                    Ok(Some(Value::Bool(b)))
+                } else {
+                    Err(anyhow::anyhow!(
+                        "TypeScript evaluator returned `{parsed}`, but `output_type` is `boolean`"
+                    ))
                 }
             }
-            None => Err(anyhow::anyhow!(
-                "TypeScript evaluator did not return a result (FINAL() was not called)"
-            )),
+            TypescriptJudgeOutputType::Float => {
+                if let Some(n) = parsed.as_f64() {
+                    Ok(Some(Value::Number(
+                        serde_json::Number::from_f64(n).ok_or_else(|| {
+                            anyhow::anyhow!("TypeScript evaluator returned non-finite float: {n}")
+                        })?,
+                    )))
+                } else {
+                    Err(anyhow::anyhow!(
+                        "TypeScript evaluator returned `{parsed}`, but `output_type` is `float`"
+                    ))
+                }
+            }
         }
     }
 
@@ -459,6 +464,68 @@ mod imp {
                 make_boolean_config().output_type,
             );
             assert_that!(result, err(displays_as(contains_substring("output_type"))));
+        }
+
+        #[gtest]
+        fn test_null_result_for_boolean() {
+            let result =
+                parse_evaluator_result(Some("null".to_string()), make_boolean_config().output_type);
+            expect_that!(result, ok(none()));
+        }
+
+        #[gtest]
+        fn test_null_result_for_float() {
+            let result =
+                parse_evaluator_result(Some("null".to_string()), make_float_config().output_type);
+            expect_that!(result, ok(none()));
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn test_evaluator_returning_null_succeeds_with_none() {
+            let executor = TypescriptJudgeExecutor::with_defaults()
+                .await
+                .expect("should build executor");
+            let (input, response, datapoint) = make_chat_fixtures("hello", "world", None);
+            let config = TypescriptJudgeConfig {
+                typescript_code: r"
+                    function tensorzero_evaluator(_params: EvaluatorParams): boolean | null {
+                        return null;
+                    }
+                "
+                .to_string(),
+                output_type: TypescriptJudgeOutputType::Boolean,
+                optimize: TypescriptJudgeOptimize::Max,
+            };
+
+            let result =
+                run_typescript_judge_evaluator(&response, &input, &datapoint, &config, &executor)
+                    .await;
+            expect_that!(result, ok(none()));
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn test_evaluator_returning_nan_errors() {
+            let executor = TypescriptJudgeExecutor::with_defaults()
+                .await
+                .expect("should build executor");
+            let (input, response, datapoint) = make_chat_fixtures("hello", "world", None);
+            let config = TypescriptJudgeConfig {
+                typescript_code: r"
+                    function tensorzero_evaluator(_params: EvaluatorParams): number | null {
+                        return Number.NaN;
+                    }
+                "
+                .to_string(),
+                output_type: TypescriptJudgeOutputType::Float,
+                optimize: TypescriptJudgeOptimize::Max,
+            };
+
+            let result =
+                run_typescript_judge_evaluator(&response, &input, &datapoint, &config, &executor)
+                    .await;
+            expect_that!(result, err(displays_as(contains_substring("non-finite"))));
         }
 
         #[gtest]
