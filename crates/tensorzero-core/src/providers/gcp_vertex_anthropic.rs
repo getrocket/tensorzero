@@ -21,8 +21,8 @@ use crate::error::{DisplayOrDebugGateway, Error, ErrorDetails};
 use crate::http::{TensorZeroEventSource, TensorzeroHttpClient, TensorzeroResponseWrapper};
 use crate::inference::InferenceProvider;
 use crate::inference::types::batch::{
-    BatchRequestRow, BatchStatus, PollBatchInferenceResponse, ProviderBatchInferenceOutput,
-    ProviderBatchInferenceResponse,
+    BatchRequestRow, BatchStatus, CollectBatchInferenceResponse, PollBatchInferenceResponse,
+    ProviderBatchInferenceOutput, ProviderBatchInferenceResponse,
 };
 use crate::inference::types::chat_completion_inference_params::{
     ChatCompletionInferenceParamsV2, warn_inference_parameter_not_supported,
@@ -589,78 +589,17 @@ impl InferenceProvider for GCPVertexAnthropicProvider {
                 raw_response,
             }),
             GCPVertexJobState::Succeeded | GCPVertexJobState::PartiallySucceeded => {
-                let Some(GCPVertexBatchResponseOutputInfo::Gcs {
-                    gcs_output_directory,
-                }) = response.output_info
-                else {
-                    return Err(Error::new(ErrorDetails::InferenceServer {
-                        message: format!(
-                            "GCP Vertex Anthropic batch job has no output info in state {:?}",
-                            response.state
-                        ),
-                        raw_request: Some(raw_request),
-                        raw_response: Some(raw_response),
-                        provider_type: PROVIDER_TYPE.to_string(),
-                        api_type: ApiType::ChatCompletions,
-                    }));
-                };
-                // Vertex writes the results to `predictions.jsonl` in the job's output directory.
-                let store_and_path = make_gcp_object_store(
-                    &join_cloud_paths(&gcs_output_directory, "predictions.jsonl"),
-                    &self.credentials,
-                    dynamic_api_keys,
-                )
-                .await?;
-                let data = store_and_path
-                    .store
-                    .get(&store_and_path.path)
-                    .await
-                    .map_err(|e| {
-                        Error::new(ErrorDetails::InternalError {
-                            message: format!("Failed to get GCS object: {e}"),
-                        })
-                    })?
-                    .bytes()
-                    .await;
-                if let Ok(bytes) = &data
-                    && let Some(reason) = no_successful_row_reason(bytes)
-                {
-                    // Constructing the error logs it; the batch itself is stored as failed.
-                    let _ = Error::new(ErrorDetails::InferenceServer {
-                        message: format!(
-                            "GCP Vertex Anthropic batch has no successful rows in {}: {reason}",
-                            store_and_path.path
-                        ),
-                        raw_request: Some(raw_request.clone()),
-                        raw_response: Some(raw_response.clone()),
-                        provider_type: PROVIDER_TYPE.to_string(),
-                        api_type: ApiType::ChatCompletions,
-                    });
-                    return Ok(PollBatchInferenceResponse::Failed {
+                if response.output_info.is_none() {
+                    return Err(missing_output_info_error(
+                        &response,
                         raw_request,
                         raw_response,
-                    });
+                    ));
                 }
-                let batch_response: ProviderBatchInferenceResponse =
-                    parse_jsonl_batch_file::<GCPVertexAnthropicBatchResponseLine, _>(
-                        data,
-                        JsonlBatchFileInfo {
-                            provider_type: PROVIDER_TYPE.to_string(),
-                            raw_request,
-                            raw_response,
-                            file_id: store_and_path.path.to_string(),
-                        },
-                        ApiType::ChatCompletions,
-                        |line| {
-                            make_provider_batch_inference_output(
-                                line,
-                                &batch_request.model_name,
-                                &batch_request.model_provider_name,
-                            )
-                        },
-                    )
-                    .await?;
-                Ok(PollBatchInferenceResponse::Completed(batch_response))
+                Ok(PollBatchInferenceResponse::Ready {
+                    raw_request,
+                    raw_response,
+                })
             }
             GCPVertexJobState::Failed
             | GCPVertexJobState::Cancelling
@@ -672,6 +611,101 @@ impl InferenceProvider for GCPVertexAnthropicProvider {
             }),
         }
     }
+
+    async fn collect_batch_inference<'a>(
+        &'a self,
+        batch_request: &'a BatchRequestRow<'a>,
+        raw_request: String,
+        raw_response: String,
+        _http_client: &'a TensorzeroHttpClient,
+        dynamic_api_keys: &'a InferenceCredentials,
+    ) -> Result<CollectBatchInferenceResponse, Error> {
+        let response = parse_batch_job_response(&raw_request, &raw_response)?;
+        let Some(GCPVertexBatchResponseOutputInfo::Gcs {
+            gcs_output_directory,
+        }) = response.output_info
+        else {
+            return Err(missing_output_info_error(
+                &response,
+                raw_request,
+                raw_response,
+            ));
+        };
+        // Vertex writes the results to `predictions.jsonl` in the job's output directory.
+        let store_and_path = make_gcp_object_store(
+            &join_cloud_paths(&gcs_output_directory, "predictions.jsonl"),
+            &self.credentials,
+            dynamic_api_keys,
+        )
+        .await?;
+        let data = store_and_path
+            .store
+            .get(&store_and_path.path)
+            .await
+            .map_err(|e| {
+                Error::new(ErrorDetails::InternalError {
+                    message: format!("Failed to get GCS object: {e}"),
+                })
+            })?
+            .bytes()
+            .await;
+        if let Ok(bytes) = &data
+            && let Some(reason) = no_successful_row_reason(bytes)
+        {
+            // Constructing the error logs it; the batch itself is stored as failed.
+            let _ = Error::new(ErrorDetails::InferenceServer {
+                message: format!(
+                    "GCP Vertex Anthropic batch has no successful rows in {}: {reason}",
+                    store_and_path.path
+                ),
+                raw_request: Some(raw_request.clone()),
+                raw_response: Some(raw_response.clone()),
+                provider_type: PROVIDER_TYPE.to_string(),
+                api_type: ApiType::ChatCompletions,
+            });
+            return Ok(CollectBatchInferenceResponse::Failed {
+                raw_request,
+                raw_response,
+            });
+        }
+        let batch_response: ProviderBatchInferenceResponse =
+            parse_jsonl_batch_file::<GCPVertexAnthropicBatchResponseLine, _>(
+                data,
+                JsonlBatchFileInfo {
+                    provider_type: PROVIDER_TYPE.to_string(),
+                    raw_request,
+                    raw_response,
+                    file_id: store_and_path.path.to_string(),
+                },
+                ApiType::ChatCompletions,
+                |line| {
+                    make_provider_batch_inference_output(
+                        line,
+                        &batch_request.model_name,
+                        &batch_request.model_provider_name,
+                    )
+                },
+            )
+            .await?;
+        Ok(CollectBatchInferenceResponse::Completed(batch_response))
+    }
+}
+
+fn missing_output_info_error(
+    response: &GCPVertexBatchResponse,
+    raw_request: String,
+    raw_response: String,
+) -> Error {
+    Error::new(ErrorDetails::InferenceServer {
+        message: format!(
+            "GCP Vertex Anthropic batch job has no output info in state {:?}",
+            response.state
+        ),
+        raw_request: Some(raw_request),
+        raw_response: Some(raw_response),
+        provider_type: PROVIDER_TYPE.to_string(),
+        api_type: ApiType::ChatCompletions,
+    })
 }
 
 /// One line of the JSONL input file for a Vertex Anthropic batch prediction job.

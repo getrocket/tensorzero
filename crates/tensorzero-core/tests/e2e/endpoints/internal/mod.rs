@@ -1,4 +1,5 @@
 mod action;
+mod batch_inferences;
 mod config;
 mod datapoint_count;
 mod episodes;

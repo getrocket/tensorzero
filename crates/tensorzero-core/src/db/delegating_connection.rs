@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -18,7 +19,10 @@ use crate::config::snapshot::{ConfigSnapshot, SnapshotHash};
 use crate::config::{Config, MetricConfigLevel};
 use crate::db::BatchWriterHandle;
 use crate::db::TimeWindow;
-use crate::db::batch_inference::{BatchInferenceQueries, CompletedBatchInferenceRow};
+use crate::db::batch_inference::{
+    BatchInferenceQueries, BatchRequestDetail, BatchRequestSummaryRow, CompletedBatchInferenceRow,
+    ListBatchRequestsParams,
+};
 use crate::db::clickhouse::ClickHouseConnectionInfo;
 use crate::db::clickhouse::clickhouse_client::ClickHouseClientType;
 use crate::db::datasets::{
@@ -546,6 +550,16 @@ impl InferenceQueries for DelegatingDatabaseConnection {
             .list_functions_with_inference_count()
             .await
     }
+
+    async fn run_inference_id_query(
+        &self,
+        query: &str,
+        max_execution_time: Duration,
+    ) -> Result<Vec<Uuid>, Error> {
+        self.get_database()
+            .run_inference_id_query(query, max_execution_time)
+            .await
+    }
 }
 
 #[async_trait]
@@ -656,6 +670,34 @@ impl BatchInferenceQueries for DelegatingDatabaseConnection {
                 variant_name,
                 inference_id,
             )
+            .await
+    }
+
+    async fn list_batch_requests(
+        &self,
+        params: &ListBatchRequestsParams,
+    ) -> Result<Vec<BatchRequestSummaryRow>, Error> {
+        self.get_database().list_batch_requests(params).await
+    }
+
+    async fn get_batch_request_detail(
+        &self,
+        batch_id: Uuid,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Option<BatchRequestDetail>, Error> {
+        self.get_database()
+            .get_batch_request_detail(batch_id, limit, offset)
+            .await
+    }
+
+    async fn list_open_batch_ids(
+        &self,
+        max_age_days: u32,
+        stale_collecting_hours: u32,
+    ) -> Result<Vec<Uuid>, Error> {
+        self.get_database()
+            .list_open_batch_ids(max_age_days, stale_collecting_hours)
             .await
     }
 

@@ -24,6 +24,7 @@ pub use crate::db::BatchWriterHandle;
 pub use clickhouse_client::ClickHouseClient;
 pub use table_name::TableName;
 
+pub mod batch_evaluation_runs;
 mod batch_inference;
 mod batching;
 mod cache_queries;
@@ -36,6 +37,7 @@ mod episode_queries;
 pub mod evaluation_queries;
 pub mod feedback;
 mod howdy_queries;
+pub(crate) mod inference_id_query;
 pub mod inference_queries;
 pub mod migration_manager;
 pub mod model_inferences;

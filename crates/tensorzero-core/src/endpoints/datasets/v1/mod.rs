@@ -4,6 +4,7 @@ mod create_from_inferences;
 mod delete_datapoints;
 mod get_datapoints;
 mod list_datasets;
+mod preview_clickhouse_query;
 mod update_datapoints;
 
 pub mod types;
@@ -18,6 +19,7 @@ pub use get_datapoints::{
     list_datapoints_handler,
 };
 pub use list_datasets::{list_datasets, list_datasets_handler};
+pub use preview_clickhouse_query::{preview_clickhouse_query, preview_clickhouse_query_handler};
 pub use update_datapoints::{
     update_datapoints, update_datapoints_handler, update_datapoints_metadata,
     update_datapoints_metadata_handler,

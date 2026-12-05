@@ -1,12 +1,13 @@
 version: 0.2
 
 # Joins `<version>-arm64` and `<version>-amd64` into the multi-arch `<version>` tag
-# for the gateway and UI in ECR.
+# for the gateway and UI in ECR. `<version>` is the `IMAGE_TAG` environment variable if set,
+# else the version in `crates/Cargo.toml`.
 
 phases:
     pre_build:
         commands:
-            - export VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/Cargo.toml | head -1)
+            - export VERSION=${IMAGE_TAG:-$(sed -n 's/^version = "\(.*\)"/\1/p' crates/Cargo.toml | head -1)}
             - export ECR_REGISTRY=$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com
             - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $ECR_REGISTRY
     build:

@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use tensorzero_types_providers::serde_util::empty_string_as_none;
 
 use crate::http::TensorzeroHttpClient;
+use crate::inference::types::batch::CollectBatchInferenceResponse;
 use std::time::Duration;
 use tokio::time::Instant;
 use url::Url;
@@ -362,6 +363,20 @@ impl InferenceProvider for OpenRouterProvider {
         _http_client: &'a TensorzeroHttpClient,
         _dynamic_api_keys: &'a InferenceCredentials,
     ) -> Result<PollBatchInferenceResponse, Error> {
+        Err(ErrorDetails::UnsupportedModelProviderForBatchInference {
+            provider_type: PROVIDER_TYPE.to_string(),
+        }
+        .into())
+    }
+
+    async fn collect_batch_inference<'a>(
+        &'a self,
+        _batch_request: &'a BatchRequestRow<'a>,
+        _raw_request: String,
+        _raw_response: String,
+        _http_client: &'a TensorzeroHttpClient,
+        _dynamic_api_keys: &'a InferenceCredentials,
+    ) -> Result<CollectBatchInferenceResponse, Error> {
         Err(ErrorDetails::UnsupportedModelProviderForBatchInference {
             provider_type: PROVIDER_TYPE.to_string(),
         }

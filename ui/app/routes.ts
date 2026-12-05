@@ -21,6 +21,14 @@ export default [
 
     ...prefix("datasets", [
       route("counts", "routes/api/datasets/counts.route.ts"),
+      route(
+        "clickhouse_query_preview",
+        "routes/api/datasets/clickhouse_query_preview.route.ts",
+      ),
+      route(
+        ":dataset_name/inferences",
+        "routes/api/datasets/$dataset_name/inferences.route.ts",
+      ),
     ]),
 
     route(
@@ -183,6 +191,10 @@ export default [
         ":episode_id",
         "routes/observability/episodes/$episode_id/route.tsx",
       ),
+    ]),
+    route("batches", "routes/observability/batches/layout.tsx", [
+      index("routes/observability/batches/route.tsx"),
+      route(":batch_id", "routes/observability/batches/$batch_id/route.tsx"),
     ]),
 
     route("models", "routes/observability/models/route.tsx"),

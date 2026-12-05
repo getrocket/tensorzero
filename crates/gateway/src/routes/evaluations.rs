@@ -4,14 +4,18 @@
 
 use std::collections::HashMap;
 
-use axum::extract::State;
+use axum::Json;
+use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::Stream;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use evaluations::batch::{
+    StartBatchEvaluationOutput, StartBatchEvaluationParams, start_batch_evaluation,
+};
 use evaluations::sse_events::{
     EvaluationRunCompleteEvent, EvaluationRunErrorEvent, EvaluationRunEvent,
     EvaluationRunFatalErrorEvent, EvaluationRunStartEvent, EvaluationRunSuccessEvent,
@@ -24,6 +28,8 @@ use evaluations::{
 use tensorzero_core::cache::CacheEnabledMode;
 use tensorzero_core::config::UninitializedVariantInfo;
 use tensorzero_core::db::BatchWriterHandle;
+use tensorzero_core::db::clickhouse::batch_evaluation_runs::BatchEvaluationRunStatus;
+use tensorzero_core::db::clickhouse::clickhouse_client::ClickHouseClientType;
 use tensorzero_core::error::{Error, ErrorDetails};
 use tensorzero_core::evaluations::{EvaluationConfig, EvaluationFunctionConfig, EvaluatorConfig};
 use tensorzero_core::utils::gateway::{AppState, ResolvedAppStateData, StructuredJson};
@@ -547,4 +553,98 @@ mod tests {
             "should deserialize as NamedEvaluation with evaluation_name"
         );
     }
+}
+
+/// Handler for `POST /internal/evaluations/run_batch`
+///
+/// Starts an evaluation whose inferences go through one provider batch. The gateway scores the
+/// run once the batch completes.
+pub async fn run_batch_evaluation_handler(
+    State(app_state): AppState,
+    StructuredJson(request): StructuredJson<RunEvaluationRequest>,
+) -> Result<Json<StartBatchEvaluationOutput>, Error> {
+    // Batch runs are tracked in ClickHouse and only scored by the poller that runs with it.
+    if app_state.clickhouse_connection_info.client_type() == ClickHouseClientType::Disabled {
+        return Err(Error::new(ErrorDetails::InvalidRequest {
+            message: "Batch evaluations require ClickHouse".into(),
+        }));
+    }
+    let resolved = resolve_evaluation_config(&request, &app_state)?;
+    if request.internal_dynamic_variant_config.is_some() {
+        return Err(Error::new(ErrorDetails::InvalidRequest {
+            message: "Batch evaluations do not support `internal_dynamic_variant_config`".into(),
+        }));
+    }
+    let Some(variant_name) = request.variant_name else {
+        return Err(Error::new(ErrorDetails::InvalidRequest {
+            message: "Batch evaluations require `variant_name`".into(),
+        }));
+    };
+    if request
+        .precision_targets
+        .is_some_and(|targets| !targets.is_empty())
+    {
+        return Err(Error::new(ErrorDetails::InvalidRequest {
+            message: "Batch evaluations do not support `precision_targets`".into(),
+        }));
+    }
+
+    tracing::info!(
+        evaluation_name = ?resolved.evaluation_name,
+        dataset_name = ?request.dataset_name,
+        %variant_name,
+        "Starting batch evaluation run"
+    );
+
+    let output = start_batch_evaluation(
+        app_state,
+        StartBatchEvaluationParams {
+            function_name: resolved.function_name,
+            function_config: resolved.function_config,
+            evaluators: resolved.evaluators,
+            evaluation_name: resolved.evaluation_name,
+            dataset_name: request.dataset_name,
+            datapoint_ids: request.datapoint_ids,
+            variant_name,
+            max_datapoints: request.max_datapoints,
+        },
+    )
+    .await
+    .map_err(|e| {
+        Error::new(ErrorDetails::EvaluationRun {
+            message: format!("Failed to start batch evaluation run: {e}"),
+        })
+    })?;
+    Ok(Json(output))
+}
+
+/// Status of a batch evaluation run.
+#[derive(ts_rs::TS, Debug, Serialize)]
+#[ts(export)]
+pub struct BatchEvaluationRunStatusResponse {
+    pub evaluation_run_id: Uuid,
+    pub batch_id: Uuid,
+    pub status: BatchEvaluationRunStatus,
+    pub message: String,
+    pub num_datapoints: usize,
+}
+
+/// Handler for `GET /internal/evaluations/batch_runs/{evaluation_run_id}`
+///
+/// Returns the status of a batch evaluation run, or `null` when the run is not a batch run.
+pub async fn get_batch_evaluation_run_handler(
+    State(app_state): AppState,
+    Path(evaluation_run_id): Path<Uuid>,
+) -> Result<Json<Option<BatchEvaluationRunStatusResponse>>, Error> {
+    let run = app_state
+        .clickhouse_connection_info
+        .get_batch_evaluation_run(evaluation_run_id)
+        .await?;
+    Ok(Json(run.map(|run| BatchEvaluationRunStatusResponse {
+        evaluation_run_id: run.evaluation_run_id,
+        batch_id: run.batch_id,
+        status: run.status,
+        message: run.message,
+        num_datapoints: run.datapoint_ids.len(),
+    })))
 }

@@ -355,6 +355,44 @@ pub enum CreateDatapointsFromInferenceRequestParams {
         #[serde(flatten)]
         query: Box<ListInferencesRequest>,
     },
+
+    /// Create datapoints from the inference IDs returned by a ClickHouse query.
+    /// Only available when ClickHouse is the primary datastore.
+    #[schemars(title = "CreateDatapointsFromInferenceRequestParamsClickhouseQuery")]
+    ClickhouseQuery {
+        /// The function that every returned inference must belong to.
+        function_name: String,
+
+        /// A read-only ClickHouse query returning a single `id` column of type `UUID`,
+        /// with at most 10,000 rows and no duplicate IDs.
+        query: String,
+
+        /// When creating the datapoint, this specifies the source of the output for the datapoint.
+        /// If not provided, by default we will use the original inference output as the datapoint's output
+        /// (equivalent to `inference`).
+        #[ts(optional)]
+        output_source: Option<InferenceOutputSource>,
+    },
+}
+
+/// Request to count the inference IDs a ClickHouse query returns, before creating datapoints from them.
+/// Used by the `POST /v1/datasets/preview_clickhouse_query` endpoint.
+#[derive(ts_rs::TS, Debug, Serialize, Deserialize, JsonSchema)]
+#[export_schema]
+#[ts(export)]
+pub struct PreviewClickhouseQueryRequest {
+    /// A read-only ClickHouse query returning a single `id` column of type `UUID`,
+    /// with at most 10,000 rows and no duplicate IDs.
+    pub query: String,
+}
+
+/// Response from previewing a ClickHouse query.
+#[derive(ts_rs::TS, Debug, Serialize, Deserialize, JsonSchema)]
+#[export_schema]
+#[ts(export)]
+pub struct PreviewClickhouseQueryResponse {
+    /// The number of inference IDs the query returns.
+    pub count: u32,
 }
 
 /// Response from creating datapoints.

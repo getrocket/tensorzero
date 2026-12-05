@@ -47,6 +47,14 @@ export function toEpisodeUrl(episodeId: string): string {
 }
 
 // ============================================================================
+// Observability - Batch Inferences
+// ============================================================================
+
+export function toBatchInferenceUrl(batchId: string): string {
+  return `/observability/batches/${encodeURIComponent(batchId)}`;
+}
+
+// ============================================================================
 // Datasets
 // ============================================================================
 

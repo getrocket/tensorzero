@@ -5,9 +5,12 @@ import {
 } from "./evaluations";
 import { logger } from "~/utils/logger";
 import type {
+  EvaluationConfig,
   EvaluationRunEvent,
   FunctionConfig,
   EvaluationFunctionConfig,
+  RunEvaluationRequest,
+  UiConfig,
 } from "~/types/tensorzero";
 import { getConfig, getFunctionConfig } from "./config/index.server";
 import { getTensorZeroClient } from "./tensorzero.server";
@@ -97,6 +100,10 @@ export function cancelEvaluation(evaluationRunId: string): boolean {
 }
 
 const evaluationFormDataSchema = z.object({
+  batch_mode: z
+    .string()
+    .nullish()
+    .transform((val) => val === "true"),
   dataset_name: z.string().min(1),
   variant_name: z.string().min(1),
   concurrency_limit: z
@@ -176,6 +183,87 @@ export function parseEvaluationFormData(
 ): EvaluationFormData | null {
   const result = launchEvaluationFormDataSchema.safeParse(data);
   return result.success ? result.data : null;
+}
+
+async function getLegacyEvaluationConfigs(
+  evaluationName: string,
+  config: UiConfig,
+): Promise<{
+  evaluationConfig: EvaluationConfig;
+  functionConfig: EvaluationFunctionConfig;
+}> {
+  const evaluationConfig = config.evaluations[evaluationName];
+  if (!evaluationConfig) {
+    throw new Error(`Evaluation '${evaluationName}' not found in config`);
+  }
+  const functionConfig = await getFunctionConfig(
+    evaluationConfig.function_name,
+    config,
+  );
+  if (!functionConfig) {
+    throw new Error(
+      `Function '${evaluationConfig.function_name}' not found in config`,
+    );
+  }
+  return {
+    evaluationConfig,
+    functionConfig: toEvaluationFunctionConfig(functionConfig),
+  };
+}
+
+/**
+ * Starts an evaluation whose inferences go through one provider batch. The
+ * gateway scores the run once the batch completes.
+ */
+export async function runBatchEvaluation(
+  params:
+    | {
+        launchMode: "evaluations-legacy";
+        evaluationName: string;
+        datasetName: string;
+        variantName: string;
+        maxDatapoints?: number;
+      }
+    | {
+        launchMode: "evaluators";
+        functionName: string;
+        evaluatorNames: string[];
+        datasetName: string;
+        variantName: string;
+        maxDatapoints?: number;
+      },
+): Promise<EvaluationStartInfo> {
+  const requestBase = {
+    dataset_name: params.datasetName,
+    variant_name: params.variantName,
+    max_datapoints: params.maxDatapoints,
+    // Not used by batch runs; the request type requires them.
+    concurrency: 1,
+    inference_cache: "on",
+  };
+  let request: RunEvaluationRequest;
+  if (params.launchMode === "evaluations-legacy") {
+    const config = await getConfig();
+    const { evaluationConfig, functionConfig } =
+      await getLegacyEvaluationConfigs(params.evaluationName, config);
+    request = {
+      ...requestBase,
+      evaluation_config: evaluationConfig,
+      function_config: functionConfig,
+      evaluation_name: params.evaluationName,
+    };
+  } else {
+    request = {
+      ...requestBase,
+      function_name: params.functionName,
+      evaluator_names: params.evaluatorNames,
+    };
+  }
+  const output = await getTensorZeroClient().runBatchEvaluation(request);
+  return {
+    evaluation_run_id: output.evaluation_run_id,
+    num_datapoints: output.num_datapoints,
+  };
 }
 
 export async function runEvaluation(
@@ -298,25 +386,12 @@ export async function runEvaluation(
   const evaluationPromise =
     params.launchMode === "evaluations-legacy"
       ? (async () => {
-          const evaluationConfig = config.evaluations[params.evaluationName];
-          if (!evaluationConfig) {
-            throw new Error(
-              `Evaluation '${params.evaluationName}' not found in config`,
-            );
-          }
-          const functionConfig = await getFunctionConfig(
-            evaluationConfig.function_name,
-            config,
-          );
-          if (!functionConfig) {
-            throw new Error(
-              `Function '${evaluationConfig.function_name}' not found in config`,
-            );
-          }
+          const { evaluationConfig, functionConfig } =
+            await getLegacyEvaluationConfigs(params.evaluationName, config);
 
           return client.runEvaluationStreaming({
             evaluationConfig,
-            functionConfig: toEvaluationFunctionConfig(functionConfig),
+            functionConfig,
             evaluationName: params.evaluationName,
             datasetName,
             variantName,

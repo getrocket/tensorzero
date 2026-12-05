@@ -16,15 +16,15 @@ use tensorzero_core::db::inferences::InferenceQueries;
 use tensorzero_core::db::model_inferences::ModelInferenceQueries;
 use tensorzero_core::db::test_helpers::TestDatabaseHelpers;
 use tensorzero_core::endpoints::batch_inference::{
-    PollInferenceResponse, PollPathParams, get_batch_inferences, get_batch_request,
+    PollPathParams, get_batch_inferences, get_batch_request,
     get_completed_batch_inference_response, write_batch_request_row,
-    write_completed_batch_inference, write_poll_batch_inference,
+    write_batch_request_status_update, write_completed_batch_inference,
 };
 use tensorzero_core::endpoints::inference::{InferenceParams, InferenceResponse};
 use tensorzero_core::function::{FunctionConfig, FunctionConfigChat, FunctionConfigJson};
 use tensorzero_core::inference::types::batch::{
-    BatchModelInferenceRow, BatchRequestRow, BatchStatus, PollBatchInferenceResponse,
-    ProviderBatchInferenceOutput, ProviderBatchInferenceResponse, UnparsedBatchRequestRow,
+    BatchModelInferenceRow, BatchRequestRow, BatchStatus, ProviderBatchInferenceOutput,
+    ProviderBatchInferenceResponse, UnparsedBatchRequestRow,
 };
 use tensorzero_core::inference::types::{
     ContentBlockChatOutput, ContentBlockOutput, FinishReason, JsonInferenceOutput, StoredInput,
@@ -226,7 +226,7 @@ async fn test_get_batch_request_endpoint(
 }
 make_db_test!(test_get_batch_request_endpoint);
 
-async fn test_write_poll_batch_inference_endpoint(
+async fn test_write_batch_request_status_update_endpoint(
     database: impl BatchInferenceQueries
     + ConfigQueries
     + InferenceQueries
@@ -256,29 +256,16 @@ async fn test_write_poll_batch_inference_endpoint(
         errors,
         snapshot_hash: Some(SnapshotHash::new_test()),
     });
-    let config = Config::new_empty()
-        .await
-        .unwrap()
-        .into_config_without_writing_for_tests();
-
     // Write a pending batch
-    let poll_inference_response = write_poll_batch_inference(
+    write_batch_request_status_update(
         &database,
         &batch_request,
-        PollBatchInferenceResponse::Pending {
-            raw_request: raw_request.clone(),
-            raw_response: raw_response.clone(),
-        },
-        Arc::from("dummy"),
-        &config,
+        BatchStatus::Pending,
+        raw_request.clone(),
+        raw_response.clone(),
     )
     .await
-    .unwrap();
-    assert_eq!(
-        poll_inference_response,
-        PollInferenceResponse::Pending,
-        "Response should be Pending"
-    );
+    .expect("Writing a pending status row should succeed");
     let query = PollPathParams {
         batch_id,
         inference_id: None,
@@ -309,23 +296,15 @@ async fn test_write_poll_batch_inference_endpoint(
         errors: vec![],
         snapshot_hash: Some(SnapshotHash::new_test()),
     });
-    let poll_inference_response = write_poll_batch_inference(
+    write_batch_request_status_update(
         &database,
         &batch_request,
-        PollBatchInferenceResponse::Failed {
-            raw_request: raw_request.clone(),
-            raw_response: raw_response.clone(),
-        },
-        Arc::from("dummy"),
-        &config,
+        BatchStatus::Failed,
+        raw_request.clone(),
+        raw_response.clone(),
     )
     .await
-    .unwrap();
-    assert_eq!(
-        poll_inference_response,
-        PollInferenceResponse::Failed,
-        "Response should be Failed"
-    );
+    .expect("Writing a failed status row should succeed");
 
     let query = PollPathParams {
         batch_id,
@@ -342,7 +321,7 @@ async fn test_write_poll_batch_inference_endpoint(
     .await;
     assert_eq!(batch_request.batch_id, batch_id, "batch_id should match");
 }
-make_db_test!(test_write_poll_batch_inference_endpoint);
+make_db_test!(test_write_batch_request_status_update_endpoint);
 
 #[tokio::test]
 async fn test_batch_request_has_snapshot_hash_clickhouse() {
@@ -368,20 +347,12 @@ async fn test_batch_request_has_snapshot_hash_clickhouse() {
         errors: vec![],
         snapshot_hash: Some(SnapshotHash::new_test()),
     });
-    let config = Config::new_empty()
-        .await
-        .unwrap()
-        .into_config_without_writing_for_tests();
-
-    write_poll_batch_inference(
+    write_batch_request_status_update(
         &clickhouse,
         &batch_request,
-        PollBatchInferenceResponse::Pending {
-            raw_request: raw_request.clone(),
-            raw_response: raw_response.clone(),
-        },
-        Arc::from("dummy"),
-        &config,
+        BatchStatus::Pending,
+        raw_request.clone(),
+        raw_response.clone(),
     )
     .await
     .unwrap();
@@ -425,20 +396,12 @@ async fn test_batch_request_has_snapshot_hash_postgres() {
         errors: vec![],
         snapshot_hash: Some(SnapshotHash::new_test()),
     });
-    let config = Config::new_empty()
-        .await
-        .unwrap()
-        .into_config_without_writing_for_tests();
-
-    write_poll_batch_inference(
+    write_batch_request_status_update(
         &postgres,
         &batch_request,
-        PollBatchInferenceResponse::Pending {
-            raw_request: raw_request.clone(),
-            raw_response: raw_response.clone(),
-        },
-        Arc::from("dummy"),
-        &config,
+        BatchStatus::Pending,
+        raw_request.clone(),
+        raw_response.clone(),
     )
     .await
     .unwrap();
@@ -1129,12 +1092,10 @@ async fn test_write_read_completed_batch_inference_json(
 }
 make_db_test!(test_write_read_completed_batch_inference_json);
 
-/// Tests the fix for the GCP Vertex batch inference bug:
-/// When a provider reports Completed but we fail to process the response
-/// (e.g. empty elements from all JSONL rows failing to parse),
-/// `write_poll_batch_inference` should mark the batch as Failed
-/// so it doesn't stay stuck in Pending forever.
-async fn test_write_poll_completed_batch_with_empty_elements_marks_failed(
+/// When a provider's results have no elements (e.g. all JSONL rows failed to parse),
+/// `write_completed_batch_inference` fails with an error that is not retryable, so the poll
+/// marks the batch as Failed instead of leaving it stuck in Pending.
+async fn test_write_completed_batch_with_empty_elements_is_not_retryable(
     database: impl BatchInferenceQueries
     + ConfigQueries
     + InferenceQueries
@@ -1181,48 +1142,28 @@ async fn test_write_poll_completed_batch_with_empty_elements_marks_failed(
         raw_request: raw_request.clone(),
         raw_response: raw_response.clone(),
     };
-    let result = write_poll_batch_inference(
+    let error = write_completed_batch_inference(
         &database,
         &batch_request,
-        PollBatchInferenceResponse::Completed(completed_response),
+        completed_response,
         Arc::from("test_provider"),
         &config,
     )
-    .await;
-
-    // Should return an error (MissingBatchInferenceResponse)
+    .await
+    .expect_err("write_completed_batch_inference should fail when elements is empty");
     assert!(
-        result.is_err(),
-        "write_poll_batch_inference should fail when elements is empty"
-    );
-
-    // The batch should now be marked as Failed in the database
-    let query = PollPathParams {
-        batch_id,
-        inference_id: None,
-    };
-    let batch_request_result = poll_for_result_with_interval_and_timeout(
-        || get_batch_request(&database, &query),
-        |r| r.status == BatchStatus::Failed,
-        std::time::Duration::from_millis(500),
-        std::time::Duration::from_secs(30),
-        "Timed out waiting for batch status to become Failed after processing error",
-    )
-    .await;
-    assert_eq!(
-        batch_request_result.status,
-        BatchStatus::Failed,
-        "Batch should be marked as Failed when processing a completed batch fails"
+        !error.is_retryable_batch_error(),
+        "Empty results should not be retryable, so the batch is marked as Failed: {error}"
     );
 }
-make_db_test!(test_write_poll_completed_batch_with_empty_elements_marks_failed);
+make_db_test!(test_write_completed_batch_with_empty_elements_is_not_retryable);
 
 /// Tests the DB replication lag scenario:
 /// Provider reports Completed with valid elements (non-empty), but the
 /// `BatchModelInference` rows are not yet visible in the database (simulated
-/// by not writing them at all). The batch should stay Pending so the next
-/// poll can retry once the rows become visible.
-async fn test_replication_lag_completed_batch_stays_pending_for_retry(
+/// by not writing them at all). `write_completed_batch_inference` fails with a
+/// retryable error, so the poll writes the batch back as Pending for the next poll.
+async fn test_replication_lag_completed_batch_is_retryable(
     database: impl BatchInferenceQueries
     + ConfigQueries
     + InferenceQueries
@@ -1298,50 +1239,19 @@ async fn test_replication_lag_completed_batch_stays_pending_for_retry(
         raw_response: raw_response.clone(),
     };
 
-    // Poll with the completed response — DB has no BatchModelInference rows
-    let result = write_poll_batch_inference(
+    // Write the completed response — DB has no BatchModelInference rows
+    let error = write_completed_batch_inference(
         &database,
         &batch_request,
-        PollBatchInferenceResponse::Completed(completed_response),
+        completed_response,
         Arc::from("test_provider"),
         &config,
     )
-    .await;
-
-    // The batch should stay Pending (not Failed) so the next poll can retry
-    // once the DB rows become visible.
-    match result {
-        Ok(PollInferenceResponse::Pending) => {
-            // This is the desired behavior after the fix
-        }
-        Ok(other) => {
-            panic!("Expected Pending response for replication lag scenario, got: {other:?}");
-        }
-        Err(e) => {
-            // Current (broken) behavior: returns an error and marks batch as Failed.
-            // After the fix, this path should not be taken.
-            panic!("Replication lag scenario should return Pending, not error: {e}");
-        }
-    }
-
-    // Verify the batch is still Pending in the database (not Failed)
-    let query = PollPathParams {
-        batch_id,
-        inference_id: None,
-    };
-    let batch_request_result = poll_for_result_with_interval_and_timeout(
-        || get_batch_request(&database, &query),
-        |r| r.status == BatchStatus::Pending,
-        std::time::Duration::from_millis(500),
-        std::time::Duration::from_secs(10),
-        "Batch should remain Pending during replication lag, but status changed",
-    )
-    .await;
-    assert_eq!(
-        batch_request_result.status,
-        BatchStatus::Pending,
-        "Batch should stay Pending when provider completed but DB rows not yet visible \
-         (replication lag). Marking as Failed permanently loses the batch."
+    .await
+    .expect_err("Replication lag scenario should fail to write the inferences");
+    assert!(
+        error.is_retryable_batch_error(),
+        "Replication lag should be retryable, so the batch stays Pending: {error}"
     );
 }
-make_db_test!(test_replication_lag_completed_batch_stays_pending_for_retry);
+make_db_test!(test_replication_lag_completed_batch_is_retryable);

@@ -2,6 +2,7 @@ use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use chrono::{TimeDelta, Utc};
 use futures::future::{join_all, try_join_all};
 use indexmap::IndexMap;
 use itertools::izip;
@@ -9,10 +10,11 @@ use metrics::counter;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::iter::repeat;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::try_join;
 use tracing::instrument;
 use uuid::Uuid;
@@ -28,20 +30,25 @@ use crate::cost::{
     CostConfig, ResponseMode, compute_cost, load_cost_config, load_unified_cost_config,
 };
 use crate::db::ConfigQueries;
-use crate::db::batch_inference::{BatchInferenceQueries, CompletedBatchInferenceRow};
+use crate::db::batch_inference::{
+    BatchInferenceQueries, CompletedBatchInferenceRow, OPEN_BATCH_MAX_AGE_DAYS,
+    STALE_COLLECTING_AGE_HOURS,
+};
 use crate::db::delegating_connection::DelegatingDatabaseConnection;
 use crate::db::inferences::InferenceQueries;
 use crate::db::model_inferences::ModelInferenceQueries;
+use crate::db::query_helpers::uuid_to_datetime;
 use crate::error::{Error, ErrorDetails, IMPOSSIBLE_ERROR_MESSAGE};
 use crate::function::FunctionConfig;
-use crate::http::TensorzeroHttpClient;
+use crate::http::{CowNoClone, TensorzeroHttpClient};
 use crate::inference::types::RequestMessage;
 use crate::inference::types::RequestMessageExt;
 use crate::inference::types::batch::{
     BatchEpisodeIds, BatchEpisodeIdsWithSize, BatchInferenceDatabaseInsertMetadata,
     BatchInferenceParams, BatchInferenceParamsWithSize, BatchModelInferenceRow,
-    BatchOutputSchemasWithSize, BatchRequestRow, BatchStatus, PollBatchInferenceResponse,
-    ProviderBatchInferenceOutput, ProviderBatchInferenceResponse, UnparsedBatchRequestRow,
+    BatchOutputSchemasWithSize, BatchRequestRow, BatchStatus, CollectBatchInferenceResponse,
+    PollBatchInferenceResponse, ProviderBatchInferenceOutput, ProviderBatchInferenceResponse,
+    UnparsedBatchRequestRow,
 };
 use crate::inference::types::resolved_input::LazyResolvedInput;
 use crate::inference::types::{
@@ -51,10 +58,9 @@ use crate::inference::types::{
 };
 use crate::inference::types::{Input, InputExt, batch::StartBatchModelInferenceWithMetadata};
 use crate::jsonschema_util::JSONSchema;
-use crate::model::ModelTable;
+use crate::model::{ModelConfig, ModelProvider};
 use crate::observability::internal_metrics::TENSORZERO_INFERENCES_TOTAL;
 use crate::rate_limiting::ScopeInfo;
-use crate::relay::TensorzeroRelay;
 use crate::tool::{
     BatchDynamicToolParams, BatchDynamicToolParamsWithSize, ToolCallConfig,
     ToolCallConfigDatabaseInsert,
@@ -520,6 +526,7 @@ pub async fn poll_batch_inference_handler(
         clickhouse_connection_info,
         postgres_connection_info,
         primary_datastore,
+        batch_poll_claims,
         ..
     }): AppState,
     Path(path_params): Path<PollPathParams>,
@@ -544,42 +551,460 @@ pub async fn poll_batch_inference_handler(
         primary_datastore,
     );
 
-    let batch_request = get_batch_request(&database, &path_params).await?;
-    match batch_request.status {
-        BatchStatus::Pending => {
-            // For now, we don't support dynamic API keys for batch inference
-            let credentials = InferenceCredentials::default();
-            let (response, provider_type) = poll_batch_inference(
-                &batch_request,
-                http_client,
-                &config.models,
-                &credentials,
-                config.gateway.relay.as_ref(),
-            )
-            .await?;
-            let response = write_poll_batch_inference(
-                &database,
-                &batch_request,
-                response,
-                provider_type,
-                &config,
-            )
-            .await?;
-            Ok(Json(response.filter_by_query(path_params)).into_response())
+    let response = poll_batch_request(
+        &database,
+        &config,
+        &http_client,
+        &batch_poll_claims,
+        &path_params,
+    )
+    .await?;
+    Ok(Json(response.filter_by_query(path_params)).into_response())
+}
+
+/// Polls a whole batch started with `start_batch_inference`, the same way
+/// `GET /batch_inference/{batch_id}` does: a pending batch is polled at its model provider (and its
+/// results written if it has completed), a completed batch is read from the database.
+pub async fn poll_batch_inference_by_id(
+    app_state: &AppStateData,
+    batch_id: Uuid,
+) -> Result<PollInferenceResponse, Error> {
+    let database = DelegatingDatabaseConnection::new(
+        app_state.clickhouse_connection_info.clone(),
+        app_state.postgres_connection_info.clone(),
+        app_state.primary_datastore,
+    );
+    let path_params = PollPathParams {
+        batch_id,
+        inference_id: None,
+    };
+    poll_batch_request(
+        &database,
+        &app_state.config,
+        &app_state.http_client,
+        &app_state.batch_poll_claims,
+        &path_params,
+    )
+    .await
+}
+
+/// Polls every open batch (latest status `pending`, or `collecting` older than the stale
+/// threshold, created within the last [`OPEN_BATCH_MAX_AGE_DAYS`] days), skipping any ids in
+/// `skip_batch_ids`. Per-batch errors are logged so one failing batch never aborts the tick.
+pub async fn poll_open_batches(
+    app_state: &ResolvedAppStateData,
+    skip_batch_ids: &HashSet<Uuid>,
+) -> Result<(), Error> {
+    let database = DelegatingDatabaseConnection::new(
+        app_state.clickhouse_connection_info.clone(),
+        app_state.postgres_connection_info.clone(),
+        app_state.primary_datastore,
+    );
+    let batch_ids = database
+        .list_open_batch_ids(OPEN_BATCH_MAX_AGE_DAYS, STALE_COLLECTING_AGE_HOURS)
+        .await?;
+    poll_batch_ids_continuing_on_error(batch_ids, skip_batch_ids, |batch_id| {
+        poll_batch_inference_by_id(app_state, batch_id)
+    })
+    .await;
+    Ok(())
+}
+
+async fn poll_batch_ids_continuing_on_error<F, Fut>(
+    batch_ids: Vec<Uuid>,
+    skip_batch_ids: &HashSet<Uuid>,
+    mut poll: F,
+) where
+    F: FnMut(Uuid) -> Fut,
+    Fut: Future<Output = Result<PollInferenceResponse, Error>>,
+{
+    for batch_id in batch_ids {
+        if skip_batch_ids.contains(&batch_id) {
+            continue;
         }
+        if let Err(e) = poll(batch_id).await {
+            tracing::error!(%batch_id, "Failed to poll open batch inference: {e}");
+        }
+    }
+}
+
+/// Polls a batch while holding this gateway's claim on it. A poll that finds the batch claimed
+/// returns `Pending` without reading it.
+async fn poll_batch_request(
+    database: &DelegatingDatabaseConnection,
+    config: &Config,
+    http_client: &TensorzeroHttpClient,
+    batch_poll_claims: &Mutex<HashSet<Uuid>>,
+    path_params: &PollPathParams,
+) -> Result<PollInferenceResponse, Error> {
+    let Some(_claim) = BatchPollClaim::try_claim(batch_poll_claims, path_params.batch_id) else {
+        return Ok(PollInferenceResponse::Pending);
+    };
+    let batch_request = get_batch_request(database, path_params).await?;
+    let steps = GatewayBatchPollSteps {
+        database,
+        config,
+        http_client,
+        // For now, we don't support dynamic API keys for batch inference
+        credentials: InferenceCredentials::default(),
+    };
+    match batch_request.status {
+        BatchStatus::Pending => poll_pending_batch(&steps, &batch_request).await,
+        BatchStatus::Collecting => poll_collecting_batch(&steps, &batch_request).await,
         BatchStatus::Completed => {
             let function = config.get_function(&batch_request.function_name)?;
             let response = get_completed_batch_inference_response(
-                &database,
+                database,
                 &batch_request,
-                &path_params,
+                path_params,
                 &function,
             )
             .await?;
-            let response = PollInferenceResponse::Completed(response);
-            Ok(Json(response.filter_by_query(path_params)).into_response())
+            Ok(PollInferenceResponse::Completed(response))
         }
-        BatchStatus::Failed => Ok(Json(PollInferenceResponse::Failed).into_response()),
+        BatchStatus::Failed => Ok(PollInferenceResponse::Failed),
+    }
+}
+
+/// This gateway's claim on a batch id in `AppStateData::batch_poll_claims`. Dropping it releases
+/// the claim, so the claim is released on every exit from a poll, including errors and
+/// cancellation.
+struct BatchPollClaim<'a> {
+    claims: &'a Mutex<HashSet<Uuid>>,
+    batch_id: Uuid,
+}
+
+impl<'a> BatchPollClaim<'a> {
+    /// Returns `None` if another poll in this gateway holds the claim.
+    fn try_claim(claims: &'a Mutex<HashSet<Uuid>>, batch_id: Uuid) -> Option<Self> {
+        let claimed = claims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(batch_id);
+        if !claimed {
+            return None;
+        }
+        Some(Self { claims, batch_id })
+    }
+}
+
+impl Drop for BatchPollClaim<'_> {
+    fn drop(&mut self) {
+        self.claims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.batch_id);
+    }
+}
+
+/// How long a `collecting` row belongs to a collect that may still be running. A poll that finds
+/// an older `collecting` row collects the batch again.
+fn stale_collecting_age() -> TimeDelta {
+    TimeDelta::hours(i64::from(STALE_COLLECTING_AGE_HOURS))
+}
+
+/// The provider calls and database writes that move a batch from `pending` through
+/// `collecting` to `completed` or `failed`.
+trait BatchPollSteps: Sync {
+    /// Polls the batch's status at its model provider.
+    fn poll(
+        &self,
+        batch_request: &BatchRequestRow<'_>,
+    ) -> impl Future<Output = Result<PollBatchInferenceResponse, Error>> + Send;
+
+    /// Downloads the results of a batch the provider reported as ready.
+    fn collect(
+        &self,
+        batch_request: &BatchRequestRow<'_>,
+        raw_request: String,
+        raw_response: String,
+    ) -> impl Future<Output = Result<CollectBatchInferenceResponse, Error>> + Send;
+
+    /// Writes the inferences of a collected batch, skipping those that are already written.
+    /// Returns every inference of the batch, including the skipped ones.
+    fn write_inferences(
+        &self,
+        batch_request: &BatchRequestRow<'_>,
+        response: ProviderBatchInferenceResponse,
+    ) -> impl Future<Output = Result<Vec<InferenceResponse>, Error>> + Send;
+
+    /// Writes a new status row for the batch.
+    fn write_status(
+        &self,
+        batch_request: &BatchRequestRow<'_>,
+        status: BatchStatus,
+        raw_request: String,
+        raw_response: String,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+}
+
+struct GatewayBatchPollSteps<'a> {
+    database: &'a DelegatingDatabaseConnection,
+    config: &'a Config,
+    http_client: &'a TensorzeroHttpClient,
+    credentials: InferenceCredentials,
+}
+
+impl BatchPollSteps for GatewayBatchPollSteps<'_> {
+    async fn poll(
+        &self,
+        batch_request: &BatchRequestRow<'_>,
+    ) -> Result<PollBatchInferenceResponse, Error> {
+        let model_config = get_batch_model(batch_request, self.config).await?;
+        get_batch_model_provider(batch_request, &model_config)?
+            .poll_batch_inference(batch_request, self.http_client, &self.credentials)
+            .await
+    }
+
+    async fn collect(
+        &self,
+        batch_request: &BatchRequestRow<'_>,
+        raw_request: String,
+        raw_response: String,
+    ) -> Result<CollectBatchInferenceResponse, Error> {
+        let model_config = get_batch_model(batch_request, self.config).await?;
+        get_batch_model_provider(batch_request, &model_config)?
+            .collect_batch_inference(
+                batch_request,
+                raw_request,
+                raw_response,
+                self.http_client,
+                &self.credentials,
+            )
+            .await
+    }
+
+    async fn write_inferences(
+        &self,
+        batch_request: &BatchRequestRow<'_>,
+        response: ProviderBatchInferenceResponse,
+    ) -> Result<Vec<InferenceResponse>, Error> {
+        let model_config = get_batch_model(batch_request, self.config).await?;
+        let provider_type =
+            Arc::from(get_batch_model_provider(batch_request, &model_config)?.provider_type());
+        write_completed_batch_inference(
+            self.database,
+            batch_request,
+            response,
+            provider_type,
+            self.config,
+        )
+        .await
+    }
+
+    async fn write_status(
+        &self,
+        batch_request: &BatchRequestRow<'_>,
+        status: BatchStatus,
+        raw_request: String,
+        raw_response: String,
+    ) -> Result<(), Error> {
+        write_batch_request_status_update(
+            self.database,
+            batch_request,
+            status,
+            raw_request,
+            raw_response,
+        )
+        .await
+    }
+}
+
+/// Polls a `pending` batch at its provider. A batch the provider reports as ready is written as
+/// `collecting` with the provider's status JSON, then collected.
+async fn poll_pending_batch(
+    steps: &impl BatchPollSteps,
+    batch_request: &BatchRequestRow<'_>,
+) -> Result<PollInferenceResponse, Error> {
+    match steps.poll(batch_request).await? {
+        PollBatchInferenceResponse::Pending {
+            raw_request,
+            raw_response,
+        } => {
+            steps
+                .write_status(
+                    batch_request,
+                    BatchStatus::Pending,
+                    raw_request,
+                    raw_response,
+                )
+                .await?;
+            Ok(PollInferenceResponse::Pending)
+        }
+        PollBatchInferenceResponse::Ready {
+            raw_request,
+            raw_response,
+        } => {
+            steps
+                .write_status(
+                    batch_request,
+                    BatchStatus::Collecting,
+                    raw_request.clone(),
+                    raw_response.clone(),
+                )
+                .await?;
+            collect_batch(steps, batch_request, raw_request, raw_response).await
+        }
+        PollBatchInferenceResponse::Failed {
+            raw_request,
+            raw_response,
+        } => {
+            steps
+                .write_status(
+                    batch_request,
+                    BatchStatus::Failed,
+                    raw_request,
+                    raw_response,
+                )
+                .await?;
+            Ok(PollInferenceResponse::Failed)
+        }
+    }
+}
+
+/// A recent `collecting` row belongs to a collect that may still be running, so the batch stays
+/// pending for the caller. A stale one is collected again from the status JSON it stores.
+async fn poll_collecting_batch(
+    steps: &impl BatchPollSteps,
+    batch_request: &BatchRequestRow<'_>,
+) -> Result<PollInferenceResponse, Error> {
+    let collecting_since = uuid_to_datetime(batch_request.id)?;
+    if Utc::now() - collecting_since < stale_collecting_age() {
+        return Ok(PollInferenceResponse::Pending);
+    }
+    let (Some(raw_request), Some(raw_response)) =
+        (&batch_request.raw_request, &batch_request.raw_response)
+    else {
+        return Err(Error::new(ErrorDetails::InternalError {
+            message: format!(
+                "The `collecting` row of batch `{}` has no stored provider status",
+                batch_request.batch_id
+            ),
+        }));
+    };
+    collect_batch(
+        steps,
+        batch_request,
+        raw_request.to_string(),
+        raw_response.to_string(),
+    )
+    .await
+}
+
+/// Collects a batch whose `collecting` row is written, writes its inferences, then writes
+/// `completed`. A failure writes `pending` so that a later poll collects the batch again, except
+/// that results which can never be written mark the batch `failed`.
+async fn collect_batch(
+    steps: &impl BatchPollSteps,
+    batch_request: &BatchRequestRow<'_>,
+    raw_request: String,
+    raw_response: String,
+) -> Result<PollInferenceResponse, Error> {
+    let response = match steps
+        .collect(batch_request, raw_request.clone(), raw_response.clone())
+        .await
+    {
+        Ok(CollectBatchInferenceResponse::Completed(response)) => response,
+        Ok(CollectBatchInferenceResponse::Failed {
+            raw_request,
+            raw_response,
+        }) => {
+            steps
+                .write_status(
+                    batch_request,
+                    BatchStatus::Failed,
+                    raw_request,
+                    raw_response,
+                )
+                .await?;
+            return Ok(PollInferenceResponse::Failed);
+        }
+        Err(e) => {
+            write_pending_after_failed_collect(steps, batch_request, raw_request, raw_response)
+                .await;
+            return Err(e);
+        }
+    };
+    let inferences = match steps.write_inferences(batch_request, response).await {
+        Ok(inferences) => inferences,
+        Err(e) => {
+            // Transient errors (e.g. DB replication lag — provider returned valid
+            // results but BatchModelInference rows aren't visible yet) should keep
+            // the batch as Pending so the next poll can retry.
+            if e.is_retryable_batch_error() {
+                tracing::warn!(
+                    batch_id = %batch_request.batch_id,
+                    "Transient error processing completed batch: {e}. \
+                     Keeping batch as Pending for retry on next poll."
+                );
+                write_pending_after_failed_collect(steps, batch_request, raw_request, raw_response)
+                    .await;
+                return Ok(PollInferenceResponse::Pending);
+            }
+            // Permanent errors (e.g. all JSONL rows failed to parse) should mark
+            // the batch as Failed so we don't retry indefinitely.
+            tracing::error!(
+                batch_id = %batch_request.batch_id,
+                "Failed to process completed batch inference: {e}. Marking batch as failed."
+            );
+            if let Err(status_err) = steps
+                .write_status(
+                    batch_request,
+                    BatchStatus::Failed,
+                    raw_request,
+                    raw_response,
+                )
+                .await
+            {
+                tracing::error!(
+                    batch_id = %batch_request.batch_id,
+                    "Additionally failed to mark batch as failed: {status_err}"
+                );
+            }
+            return Err(e);
+        }
+    };
+    if let Err(e) = steps
+        .write_status(
+            batch_request,
+            BatchStatus::Completed,
+            raw_request.clone(),
+            raw_response.clone(),
+        )
+        .await
+    {
+        write_pending_after_failed_collect(steps, batch_request, raw_request, raw_response).await;
+        return Err(e);
+    }
+    Ok(PollInferenceResponse::Completed(
+        CompletedBatchInferenceResponse {
+            batch_id: batch_request.batch_id,
+            inferences,
+        },
+    ))
+}
+
+/// Writes `pending` after a collect failed, so that the next poll asks the provider again.
+/// The caller returns the collect's error; a failure here is only logged.
+async fn write_pending_after_failed_collect(
+    steps: &impl BatchPollSteps,
+    batch_request: &BatchRequestRow<'_>,
+    raw_request: String,
+    raw_response: String,
+) {
+    if let Err(e) = steps
+        .write_status(
+            batch_request,
+            BatchStatus::Pending,
+            raw_request,
+            raw_response,
+        )
+        .await
+    {
+        tracing::error!(
+            batch_id = %batch_request.batch_id,
+            "Failed to write batch back as pending after a failed collect: {e}"
+        );
     }
 }
 
@@ -656,30 +1081,31 @@ pub async fn get_batch_request(
     }
 }
 
-/// Polls a batch inference request from the model provider that
-/// the original request was sent to
-///
-/// Returns: a `(PollBatchInferenceResponse, Arc<str>)` tuple where the first element
-/// is the current status of the batch (and if it's newly completed, the response),
-/// and the second element is the provider type (e.g. "openai", "anthropic").
-async fn poll_batch_inference(
-    batch_request: &BatchRequestRow<'static>,
-    http_client: TensorzeroHttpClient,
-    models: &ModelTable,
-    credentials: &InferenceCredentials,
-    relay: Option<&TensorzeroRelay>,
-) -> Result<(PollBatchInferenceResponse, Arc<str>), Error> {
-    // Retrieve the relevant model provider
-    // Call model.poll_batch_inference on it
-    let model_config = models
-        .get(batch_request.model_name.as_ref(), relay)
+/// Looks up the model that the batch was started with.
+async fn get_batch_model<'a>(
+    batch_request: &BatchRequestRow<'_>,
+    config: &'a Config,
+) -> Result<CowNoClone<'a, ModelConfig>, Error> {
+    config
+        .models
+        .get(
+            batch_request.model_name.as_ref(),
+            config.gateway.relay.as_ref(),
+        )
         .await?
         .ok_or_else(|| {
             Error::new(ErrorDetails::InvalidModel {
                 model_name: batch_request.model_name.to_string(),
             })
-        })?;
-    let model_provider = model_config
+        })
+}
+
+/// Looks up the model provider that the batch was started with.
+fn get_batch_model_provider<'a>(
+    batch_request: &BatchRequestRow<'_>,
+    model_config: &'a ModelConfig,
+) -> Result<&'a ModelProvider, Error> {
+    model_config
         .providers
         .get(batch_request.model_provider_name.as_ref())
         .ok_or_else(|| {
@@ -687,12 +1113,7 @@ async fn poll_batch_inference(
                 model_name: batch_request.model_name.to_string(),
                 provider_name: batch_request.model_provider_name.to_string(),
             })
-        })?;
-    let provider_type = Arc::from(model_provider.provider_type());
-    let response = model_provider
-        .poll_batch_inference(batch_request, &http_client, credentials)
-        .await?;
-    Ok((response, provider_type))
+        })
 }
 
 // Helper struct for writing to the `BatchModelInference` table in ClickHouse
@@ -842,121 +1263,9 @@ pub async fn write_batch_request_row(
     database.write_batch_request(batch_request).await
 }
 
-/// Writes the status of a batch inference request to the database
-/// This is a light operation unless the batch is freshly completed, in which case it writes
-/// ChatInferences / JsonInferences and ModelInferences as well as updating the
-/// BatchRequest table with a new row.
-///
-/// Note: only call this function if the batch was Pending prior to being polled.
-/// We don't need to poll if the batch is failed or completed because the status will not change.
-pub async fn write_poll_batch_inference(
-    database: &(impl BatchInferenceQueries + ConfigQueries + InferenceQueries + ModelInferenceQueries),
-    batch_request: &BatchRequestRow<'_>,
-    response: PollBatchInferenceResponse,
-    provider_type: Arc<str>,
-    config: &Config,
-) -> Result<PollInferenceResponse, Error> {
-    match response {
-        PollBatchInferenceResponse::Pending {
-            raw_request,
-            raw_response,
-        } => {
-            write_batch_request_status_update(
-                database,
-                batch_request,
-                BatchStatus::Pending,
-                raw_request,
-                raw_response,
-            )
-            .await?;
-            Ok(PollInferenceResponse::Pending)
-        }
-        PollBatchInferenceResponse::Completed(response) => {
-            let raw_request = response.raw_request.clone();
-            let raw_response = response.raw_response.clone();
-            let inferences = match write_completed_batch_inference(
-                database,
-                batch_request,
-                response,
-                provider_type,
-                config,
-            )
-            .await
-            {
-                Ok(inferences) => inferences,
-                Err(e) => {
-                    // Transient errors (e.g. DB replication lag — provider returned valid
-                    // results but BatchModelInference rows aren't visible yet) should keep
-                    // the batch as Pending so the next poll can retry.
-                    if e.is_retryable_batch_error() {
-                        tracing::warn!(
-                            batch_id = %batch_request.batch_id,
-                            "Transient error processing completed batch: {e}. \
-                             Keeping batch as Pending for retry on next poll."
-                        );
-                        // No status write needed — the batch is already Pending.
-                        return Ok(PollInferenceResponse::Pending);
-                    }
-                    // Permanent errors (e.g. all JSONL rows failed to parse) should mark
-                    // the batch as Failed so we don't retry indefinitely.
-                    tracing::error!(
-                        batch_id = %batch_request.batch_id,
-                        "Failed to process completed batch inference: {e}. Marking batch as failed."
-                    );
-                    if let Err(status_err) = write_batch_request_status_update(
-                        database,
-                        batch_request,
-                        BatchStatus::Failed,
-                        raw_request,
-                        raw_response,
-                    )
-                    .await
-                    {
-                        tracing::error!(
-                            batch_id = %batch_request.batch_id,
-                            "Additionally failed to mark batch as failed: {status_err}"
-                        );
-                    }
-                    return Err(e);
-                }
-            };
-            // NOTE - in older versions of TensorZero, we were missing this call.
-            // As a result, some customers may have databases with duplicate inferences.
-            write_batch_request_status_update(
-                database,
-                batch_request,
-                BatchStatus::Completed,
-                raw_request,
-                raw_response,
-            )
-            .await?;
-            Ok(PollInferenceResponse::Completed(
-                CompletedBatchInferenceResponse {
-                    batch_id: batch_request.batch_id,
-                    inferences,
-                },
-            ))
-        }
-        PollBatchInferenceResponse::Failed {
-            raw_request,
-            raw_response,
-        } => {
-            write_batch_request_status_update(
-                database,
-                batch_request,
-                BatchStatus::Failed,
-                raw_request,
-                raw_response,
-            )
-            .await?;
-            Ok(PollInferenceResponse::Failed)
-        }
-    }
-}
-
 /// This function updates the status of a batch request in the database
 /// It only updates the status of the batch request and does not write any other data to the database
-async fn write_batch_request_status_update(
+pub async fn write_batch_request_status_update(
     database: &(dyn BatchInferenceQueries + Sync),
     batch_request: &BatchRequestRow<'_>,
     status: BatchStatus,
@@ -1033,8 +1342,9 @@ async fn resolve_batch_cost_config(
         .cloned()
 }
 
-/// This function writes ChatInferences / JsonInferences and ModelInferences to the database
-/// and updates the BatchRequest table with a new row.
+/// This function writes ChatInferences / JsonInferences and ModelInferences to the database.
+/// Inferences that are already written are skipped, so a batch collected again does not
+/// duplicate them; the returned responses include them.
 ///
 /// It takes a `ProviderBatchInferenceResponse` which is the response from the model provider
 /// and converts it into a `Vec<InferenceResponse>` which is what gets written to the database.
@@ -1072,6 +1382,8 @@ pub async fn write_completed_batch_inference<'a>(
         .function_name
         .clone();
     let function = config.get_function(function_name)?;
+    let written_inference_ids =
+        get_written_batch_inference_ids(database, batch_request, &function).await?;
     // Resolve batch cost config on a best-effort basis.
     // Prefer the config snapshot used when the batch was created to ensure deterministic
     // pricing even if the config has been reloaded since the batch started.
@@ -1195,6 +1507,9 @@ pub async fn write_completed_batch_inference<'a>(
             false, // batch inference does not support include_raw_response
         );
         inferences.push(inference_response);
+        if written_inference_ids.contains(&inference_id) {
+            continue;
+        }
         let metadata = InferenceDatabaseInsertMetadata {
             function_name: function_name.to_string(),
             variant_name: variant_name.to_string(),
@@ -1255,6 +1570,37 @@ pub async fn write_completed_batch_inference<'a>(
         .await?;
 
     Ok(inferences)
+}
+
+/// Returns the ids of the batch's inferences that are already written to the inference table.
+async fn get_written_batch_inference_ids(
+    database: &(dyn BatchInferenceQueries + Sync),
+    batch_request: &BatchRequestRow<'_>,
+    function: &FunctionConfig,
+) -> Result<HashSet<Uuid>, Error> {
+    let rows = match function {
+        FunctionConfig::Chat(_) => {
+            database
+                .get_completed_chat_batch_inferences(
+                    batch_request.batch_id,
+                    &batch_request.function_name,
+                    &batch_request.variant_name,
+                    None,
+                )
+                .await?
+        }
+        FunctionConfig::Json(_) => {
+            database
+                .get_completed_json_batch_inferences(
+                    batch_request.batch_id,
+                    &batch_request.function_name,
+                    &batch_request.variant_name,
+                    None,
+                )
+                .await?
+        }
+    };
+    Ok(rows.into_iter().map(|row| row.inference_id).collect())
 }
 
 /// This function gets the batch inferences from the database for a given batch id and inference ids
@@ -1432,5 +1778,388 @@ mod tests {
             },
             "Batch inference should be rejected when observability is disabled"
         );
+    }
+
+    mod collecting {
+        use super::*;
+        use googletest::prelude::{eq, expect_that, gtest, none, some};
+        use uuid::Timestamp;
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum FakeCall {
+            Poll,
+            Collect {
+                raw_response: String,
+            },
+            WriteInferences,
+            WriteStatus {
+                status: BatchStatus,
+                raw_response: String,
+            },
+        }
+
+        /// Scripted provider responses; records every step it is asked to take.
+        struct FakeBatchPollSteps {
+            poll_response: Mutex<Option<Result<PollBatchInferenceResponse, Error>>>,
+            collect_response: Mutex<Option<Result<CollectBatchInferenceResponse, Error>>>,
+            write_inferences_error: Mutex<Option<Error>>,
+            calls: Mutex<Vec<FakeCall>>,
+        }
+
+        impl FakeBatchPollSteps {
+            fn new() -> Self {
+                Self {
+                    poll_response: Mutex::new(None),
+                    collect_response: Mutex::new(None),
+                    write_inferences_error: Mutex::new(None),
+                    calls: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn with_poll_response(
+                self,
+                response: Result<PollBatchInferenceResponse, Error>,
+            ) -> Self {
+                *self.poll_response.lock().expect("poll response lock") = Some(response);
+                self
+            }
+
+            fn with_collect_response(
+                self,
+                response: Result<CollectBatchInferenceResponse, Error>,
+            ) -> Self {
+                *self.collect_response.lock().expect("collect response lock") = Some(response);
+                self
+            }
+
+            fn with_write_inferences_error(self, error: Error) -> Self {
+                *self
+                    .write_inferences_error
+                    .lock()
+                    .expect("write inferences error lock") = Some(error);
+                self
+            }
+
+            fn record(&self, call: FakeCall) {
+                self.calls.lock().expect("calls lock").push(call);
+            }
+
+            fn calls(&self) -> Vec<FakeCall> {
+                self.calls.lock().expect("calls lock").clone()
+            }
+        }
+
+        impl BatchPollSteps for FakeBatchPollSteps {
+            fn poll(
+                &self,
+                _batch_request: &BatchRequestRow<'_>,
+            ) -> impl Future<Output = Result<PollBatchInferenceResponse, Error>> + Send
+            {
+                self.record(FakeCall::Poll);
+                let response = self
+                    .poll_response
+                    .lock()
+                    .expect("poll response lock")
+                    .take()
+                    .expect("the test should script a poll response");
+                std::future::ready(response)
+            }
+
+            fn collect(
+                &self,
+                _batch_request: &BatchRequestRow<'_>,
+                _raw_request: String,
+                raw_response: String,
+            ) -> impl Future<Output = Result<CollectBatchInferenceResponse, Error>> + Send
+            {
+                self.record(FakeCall::Collect { raw_response });
+                let response = self
+                    .collect_response
+                    .lock()
+                    .expect("collect response lock")
+                    .take()
+                    .expect("the test should script a collect response");
+                std::future::ready(response)
+            }
+
+            fn write_inferences(
+                &self,
+                _batch_request: &BatchRequestRow<'_>,
+                _response: ProviderBatchInferenceResponse,
+            ) -> impl Future<Output = Result<Vec<InferenceResponse>, Error>> + Send {
+                self.record(FakeCall::WriteInferences);
+                let error = self
+                    .write_inferences_error
+                    .lock()
+                    .expect("write inferences error lock")
+                    .take();
+                std::future::ready(match error {
+                    Some(error) => Err(error),
+                    None => Ok(Vec::new()),
+                })
+            }
+
+            fn write_status(
+                &self,
+                _batch_request: &BatchRequestRow<'_>,
+                status: BatchStatus,
+                _raw_request: String,
+                raw_response: String,
+            ) -> impl Future<Output = Result<(), Error>> + Send {
+                self.record(FakeCall::WriteStatus {
+                    status,
+                    raw_response,
+                });
+                std::future::ready(Ok(()))
+            }
+        }
+
+        fn make_batch_request(status: BatchStatus, id: Uuid) -> BatchRequestRow<'static> {
+            BatchRequestRow {
+                batch_id: Uuid::now_v7(),
+                id,
+                batch_params: Cow::Owned(Value::Null),
+                model_name: Arc::from("test_model"),
+                raw_request: Some(Cow::Borrowed("stored raw request")),
+                raw_response: Some(Cow::Borrowed("stored status json")),
+                model_provider_name: Cow::Borrowed("test_provider"),
+                status,
+                function_name: Cow::Borrowed("test_function"),
+                variant_name: Cow::Borrowed("test_variant"),
+                errors: Vec::new(),
+                snapshot_hash: None,
+            }
+        }
+
+        fn id_created_hours_ago(hours: u64) -> Uuid {
+            let now_secs = u64::try_from(Utc::now().timestamp()).expect("now is after 1970");
+            Uuid::new_v7(Timestamp::from_unix_time(
+                now_secs - hours * 60 * 60,
+                0,
+                0,
+                0,
+            ))
+        }
+
+        fn ready_response() -> PollBatchInferenceResponse {
+            PollBatchInferenceResponse::Ready {
+                raw_request: "poll raw request".to_string(),
+                raw_response: "ready status json".to_string(),
+            }
+        }
+
+        fn collected_response() -> CollectBatchInferenceResponse {
+            CollectBatchInferenceResponse::Completed(ProviderBatchInferenceResponse {
+                raw_request: "results raw request".to_string(),
+                raw_response: "results raw response".to_string(),
+                elements: HashMap::new(),
+            })
+        }
+
+        fn write_status_call(status: BatchStatus, raw_response: &str) -> FakeCall {
+            FakeCall::WriteStatus {
+                status,
+                raw_response: raw_response.to_string(),
+            }
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn test_ready_batch_is_collected_then_completed() {
+            let batch_request = make_batch_request(BatchStatus::Pending, Uuid::now_v7());
+            let steps = FakeBatchPollSteps::new()
+                .with_poll_response(Ok(ready_response()))
+                .with_collect_response(Ok(collected_response()));
+
+            let response = poll_pending_batch(&steps, &batch_request)
+                .await
+                .expect("a ready batch should be collected");
+
+            expect_that!(
+                response,
+                eq(&PollInferenceResponse::Completed(
+                    CompletedBatchInferenceResponse {
+                        batch_id: batch_request.batch_id,
+                        inferences: Vec::new(),
+                    }
+                ))
+            );
+            expect_that!(
+                steps.calls(),
+                eq(&vec![
+                    FakeCall::Poll,
+                    write_status_call(BatchStatus::Collecting, "ready status json"),
+                    FakeCall::Collect {
+                        raw_response: "ready status json".to_string(),
+                    },
+                    FakeCall::WriteInferences,
+                    write_status_call(BatchStatus::Completed, "ready status json"),
+                ])
+            );
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn test_failed_collect_writes_pending_back() {
+            let batch_request = make_batch_request(BatchStatus::Pending, Uuid::now_v7());
+            let steps = FakeBatchPollSteps::new()
+                .with_poll_response(Ok(ready_response()))
+                .with_collect_response(Err(Error::new(ErrorDetails::InternalError {
+                    message: "download failed".to_string(),
+                })));
+
+            let error = poll_pending_batch(&steps, &batch_request)
+                .await
+                .expect_err("a failed collect should return its error");
+
+            expect_that!(
+                error.get_details(),
+                eq(&ErrorDetails::InternalError {
+                    message: "download failed".to_string(),
+                })
+            );
+            expect_that!(
+                steps.calls(),
+                eq(&vec![
+                    FakeCall::Poll,
+                    write_status_call(BatchStatus::Collecting, "ready status json"),
+                    FakeCall::Collect {
+                        raw_response: "ready status json".to_string(),
+                    },
+                    write_status_call(BatchStatus::Pending, "ready status json"),
+                ])
+            );
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn test_retryable_write_error_writes_pending_back() {
+            let batch_request = make_batch_request(BatchStatus::Pending, Uuid::now_v7());
+            let steps = FakeBatchPollSteps::new()
+                .with_poll_response(Ok(ready_response()))
+                .with_collect_response(Ok(collected_response()))
+                .with_write_inferences_error(Error::new(
+                    ErrorDetails::BatchInferenceNotYetVisible {
+                        batch_id: batch_request.batch_id,
+                        expected_count: 1,
+                    },
+                ));
+
+            let response = poll_pending_batch(&steps, &batch_request)
+                .await
+                .expect("a retryable write error should leave the batch pending");
+
+            expect_that!(response, eq(&PollInferenceResponse::Pending));
+            expect_that!(
+                steps.calls(),
+                eq(&vec![
+                    FakeCall::Poll,
+                    write_status_call(BatchStatus::Collecting, "ready status json"),
+                    FakeCall::Collect {
+                        raw_response: "ready status json".to_string(),
+                    },
+                    FakeCall::WriteInferences,
+                    write_status_call(BatchStatus::Pending, "ready status json"),
+                ])
+            );
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn test_recent_collecting_batch_returns_pending_without_provider_call() {
+            let batch_request = make_batch_request(BatchStatus::Collecting, Uuid::now_v7());
+            let steps = FakeBatchPollSteps::new();
+
+            let response = poll_collecting_batch(&steps, &batch_request)
+                .await
+                .expect("a recent collecting batch should be pending");
+
+            expect_that!(response, eq(&PollInferenceResponse::Pending));
+            expect_that!(steps.calls(), eq(&Vec::<FakeCall>::new()));
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn test_stale_collecting_batch_collects_again_from_stored_status() {
+            let batch_request =
+                make_batch_request(BatchStatus::Collecting, id_created_hours_ago(2));
+            let steps = FakeBatchPollSteps::new().with_collect_response(Ok(collected_response()));
+
+            let response = poll_collecting_batch(&steps, &batch_request)
+                .await
+                .expect("a stale collecting batch should be collected again");
+
+            expect_that!(
+                response,
+                eq(&PollInferenceResponse::Completed(
+                    CompletedBatchInferenceResponse {
+                        batch_id: batch_request.batch_id,
+                        inferences: Vec::new(),
+                    }
+                ))
+            );
+            expect_that!(
+                steps.calls(),
+                eq(&vec![
+                    FakeCall::Collect {
+                        raw_response: "stored status json".to_string(),
+                    },
+                    FakeCall::WriteInferences,
+                    write_status_call(BatchStatus::Completed, "stored status json"),
+                ])
+            );
+        }
+
+        #[gtest]
+        fn test_batch_poll_claim_is_exclusive_and_released_on_drop() {
+            let claims = Mutex::new(HashSet::new());
+            let batch_id = Uuid::now_v7();
+
+            let claim = BatchPollClaim::try_claim(&claims, batch_id);
+            expect_that!(claim.as_ref().map(|c| c.batch_id), some(eq(batch_id)));
+            expect_that!(
+                BatchPollClaim::try_claim(&claims, batch_id).map(|c| c.batch_id),
+                none()
+            );
+            drop(claim);
+            expect_that!(
+                BatchPollClaim::try_claim(&claims, batch_id).map(|c| c.batch_id),
+                some(eq(batch_id))
+            );
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn test_poll_open_batches_continues_after_error_and_skips_excluded() {
+            let first = Uuid::now_v7();
+            let skipped = Uuid::now_v7();
+            let second = Uuid::now_v7();
+            let third = Uuid::now_v7();
+            let skip_batch_ids = HashSet::from([skipped]);
+            let polled = Arc::new(Mutex::new(Vec::new()));
+
+            poll_batch_ids_continuing_on_error(
+                vec![first, skipped, second, third],
+                &skip_batch_ids,
+                |batch_id| {
+                    let polled = polled.clone();
+                    async move {
+                        polled.lock().expect("mutex not poisoned").push(batch_id);
+                        if batch_id == second {
+                            return Err(Error::new(ErrorDetails::InternalError {
+                                message: "simulated provider failure".to_string(),
+                            }));
+                        }
+                        Ok(PollInferenceResponse::Pending)
+                    }
+                },
+            )
+            .await;
+
+            expect_that!(
+                polled.lock().expect("mutex not poisoned").as_slice(),
+                eq(&[first, second, third][..])
+            );
+        }
     }
 }

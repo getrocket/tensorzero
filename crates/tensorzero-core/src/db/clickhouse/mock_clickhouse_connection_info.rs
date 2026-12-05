@@ -1,5 +1,6 @@
 /// A test-only struct that implements all mock ClickHouse queries. This allows us to use a single struct in tests that need to mock multiple traits.
 use async_trait::async_trait;
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::config::Config;
@@ -182,6 +183,16 @@ impl InferenceQueries for MockClickHouseConnectionInfo {
     ) -> Result<Vec<FunctionInferenceCount>, Error> {
         self.inference_queries
             .list_functions_with_inference_count()
+            .await
+    }
+
+    async fn run_inference_id_query(
+        &self,
+        query: &str,
+        max_execution_time: Duration,
+    ) -> Result<Vec<Uuid>, Error> {
+        self.inference_queries
+            .run_inference_id_query(query, max_execution_time)
             .await
     }
 }

@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -25,6 +25,7 @@ use tokio::sync::oneshot::Sender;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::instrument;
+use uuid::Uuid;
 
 use crate::cache::CacheManager;
 use crate::config::gateway::{
@@ -257,6 +258,8 @@ pub struct AppStateData {
     /// Whether the gateway config was loaded from the database (as opposed to a file on disk).
     /// Used by the UI to decide whether to show the config editor.
     pub config_in_database: bool,
+    /// Ids of the batches that a batch inference poll in this gateway is working on.
+    pub batch_poll_claims: Arc<Mutex<HashSet<Uuid>>>,
     // Prevent `AppStateData` from being directly constructed outside of this module
     // This ensures that `AppStateData` is only ever constructed via explicit `new` methods,
     // which can ensure that we update global state.
@@ -288,6 +291,8 @@ pub struct SwappableAppStateData {
     /// Whether the gateway config was loaded from the database (as opposed to a file on disk).
     /// Used by the UI to decide whether to show the config editor.
     pub config_in_database: bool,
+    /// Ids of the batches that a batch inference poll in this gateway is working on.
+    pub batch_poll_claims: Arc<Mutex<HashSet<Uuid>>>,
 }
 
 /// `AppStateData` with a concrete config snapshot, used by route handlers and business logic.
@@ -423,6 +428,7 @@ impl SwappableAppStateData {
             shutdown_token: self.shutdown_token.clone(),
             primary_datastore: live_state.primary_datastore,
             config_in_database: self.config_in_database,
+            batch_poll_claims: self.batch_poll_claims.clone(),
             _private: (),
         }
     }
@@ -625,6 +631,7 @@ impl GatewayHandle {
                 deployment_id: None,
                 shutdown_token: cancel_token,
                 config_in_database: false,
+                batch_poll_claims: Arc::default(),
             },
             drop_wrapper: None,
             _private: (),
@@ -832,6 +839,7 @@ impl GatewayHandle {
                 deployment_id,
                 shutdown_token: cancel_token,
                 config_in_database,
+                batch_poll_claims: Arc::default(),
             },
             drop_wrapper,
             _private: (),
@@ -874,6 +882,7 @@ impl SwappableAppStateData {
             deployment_id: None,
             shutdown_token: CancellationToken::new(),
             config_in_database: self.config_in_database,
+            batch_poll_claims: Arc::default(),
         }
     }
 
@@ -968,6 +977,7 @@ impl AppStateData {
             shutdown_token,
             primary_datastore,
             config_in_database: false,
+            batch_poll_claims: Arc::default(),
             _private: (),
         })
     }

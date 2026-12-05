@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use crate::db::BatchWriterHandle;
-use crate::db::clickhouse::clickhouse_client::ClickHouseClientType;
+use crate::db::clickhouse::clickhouse_client::{ClickHouseClientType, SettingsQueryResponse};
 use crate::db::clickhouse::{
     ClickHouseClient, ClickHouseResponse, ClickHouseResponseMetadata, ExternalDataInfo,
     GetMaybeReplicatedTableEngineNameArgs, HealthCheckable, TableName,
 };
-use crate::error::{DelayedError, Error};
+use crate::error::{DelayedError, Error, ErrorDetails};
 
 static DISABLED_DATABASE_URL: LazyLock<SecretString> =
     LazyLock::new(|| SecretString::from("disabled"));
@@ -89,6 +89,17 @@ impl ClickHouseClient for DisabledClickHouseClient {
                 written_rows: 0,
             },
         })
+    }
+
+    async fn run_query_with_settings(
+        &self,
+        _query: String,
+        _settings: &HashMap<&str, &str>,
+        _max_response_bytes: usize,
+    ) -> Result<SettingsQueryResponse, DelayedError> {
+        Err(DelayedError::new(ErrorDetails::ClickHouseConnection {
+            message: "ClickHouse is disabled, so the query cannot run.".to_string(),
+        }))
     }
 
     async fn run_query_with_external_data(

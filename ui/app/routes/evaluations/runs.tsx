@@ -53,6 +53,7 @@ import { useCancelEvaluation } from "~/routes/evaluations/useCancelEvaluation";
 import { useReadOnly } from "~/context/read-only";
 import { SnapshotBanner } from "~/components/layout/SnapshotBanner";
 import BasicInfo from "~/routes/evaluations/EvaluationBasicInfo";
+import { BatchEvaluationRunBanner } from "~/routes/evaluations/BatchEvaluationRunBanner";
 import { Skeleton } from "~/components/ui/skeleton";
 import { SectionErrorNotice } from "~/components/ui/error/ErrorContentPrimitives";
 import type { RunMetricMetadata } from "~/types/tensorzero";
@@ -233,6 +234,14 @@ export async function loader({ request }: Route.LoaderArgs) {
     },
   );
 
+  const batch_runs = (
+    await Promise.all(
+      selected_evaluation_run_ids_array.map((evaluationRunId) =>
+        client.getBatchEvaluationRun(evaluationRunId),
+      ),
+    )
+  ).filter((run) => run !== null);
+
   const errors: Record<string, EvaluationErrorDisplayInfo> =
     selected_evaluation_run_ids_array.reduce(
       (acc, evaluationRunId) => {
@@ -274,6 +283,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     metric_names,
     evaluatorMetricNames,
     running_evaluation_run_ids,
+    batch_runs,
     errors,
     newFeedbackId,
     newJudgeDemonstrationId,
@@ -496,6 +506,7 @@ export default function EvaluationRunsPage({
     metric_names,
     evaluatorMetricNames,
     running_evaluation_run_ids,
+    batch_runs,
     errors,
     newFeedbackId,
     newJudgeDemonstrationId,
@@ -589,6 +600,9 @@ export default function EvaluationRunsPage({
 
       <SectionsGroup>
         <SectionLayout>
+          {batch_runs.map((run) => (
+            <BatchEvaluationRunBanner key={run.evaluation_run_id} run={run} />
+          ))}
           {hasErrorsToDisplay && (
             <>
               <SectionHeader heading="Errors" />

@@ -10,6 +10,7 @@ use sqlx::Row;
 use sqlx::types::Json;
 use sqlx::{PgPool, postgres::PgRow};
 use std::collections::HashMap;
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::config::snapshot::SnapshotHash;
@@ -514,6 +515,16 @@ impl InferenceQueries for PostgresConnectionInfo {
             .collect();
 
         Ok(results)
+    }
+
+    async fn run_inference_id_query(
+        &self,
+        _query: &str,
+        _max_execution_time: Duration,
+    ) -> Result<Vec<Uuid>, Error> {
+        Err(Error::new(ErrorDetails::InvalidRequest {
+            message: "ClickHouse queries are only available on ClickHouse. This gateway uses Postgres as its primary datastore.".to_string(),
+        }))
     }
 }
 

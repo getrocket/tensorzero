@@ -1,4 +1,6 @@
 pub mod autopilot;
+pub mod batch_inferences;
+pub mod batch_provider_status;
 pub mod config;
 pub mod config_toml;
 pub mod count_inferences;

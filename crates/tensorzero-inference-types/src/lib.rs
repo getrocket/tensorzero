@@ -643,7 +643,7 @@ impl From<JsonMode> for ModelInferenceRequestJsonMode {
 
 // =============================================================================
 // BatchStatus, StartBatchProviderInferenceResponse, PollBatchInferenceResponse,
-// ProviderBatchInferenceOutput, ProviderBatchInferenceResponse
+// CollectBatchInferenceResponse, ProviderBatchInferenceOutput, ProviderBatchInferenceResponse
 // =============================================================================
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, sqlx::Type)]
@@ -651,6 +651,8 @@ impl From<JsonMode> for ModelInferenceRequestJsonMode {
 #[sqlx(type_name = "text", rename_all = "snake_case")]
 pub enum BatchStatus {
     Pending,
+    /// The provider has finished the batch and its results are being downloaded and written.
+    Collecting,
     Completed,
     Failed,
 }
@@ -779,6 +781,21 @@ pub enum PollBatchInferenceResponse {
         raw_request: String,
         raw_response: String,
     },
+    /// The provider has finished the batch. `raw_response` is the provider's status JSON, which
+    /// `collect_batch_inference` parses again to find the results.
+    Ready {
+        raw_request: String,
+        raw_response: String,
+    },
+    Failed {
+        raw_request: String,
+        raw_response: String,
+    },
+}
+
+/// Returned from `collect_batch_inference` for a batch that the provider reported as ready.
+#[derive(Debug)]
+pub enum CollectBatchInferenceResponse {
     Completed(ProviderBatchInferenceResponse),
     Failed {
         raw_request: String,

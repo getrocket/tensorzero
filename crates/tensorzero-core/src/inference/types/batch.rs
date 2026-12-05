@@ -119,6 +119,8 @@ impl<'a> StartBatchModelInferenceWithMetadata<'a> {
 
 pub use tensorzero_inference_types::PollBatchInferenceResponse;
 
+pub use tensorzero_inference_types::CollectBatchInferenceResponse;
+
 pub use tensorzero_inference_types::BatchRequestRow;
 
 pub use tensorzero_inference_types::ProviderBatchInferenceOutput;

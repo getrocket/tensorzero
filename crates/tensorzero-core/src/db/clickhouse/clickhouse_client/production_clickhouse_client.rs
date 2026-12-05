@@ -22,7 +22,7 @@ use crate::db::clickhouse::HealthCheckable;
 use crate::db::clickhouse::Rows;
 use crate::db::clickhouse::TableName;
 use crate::db::clickhouse::batching::BatchSender;
-use crate::db::clickhouse::clickhouse_client::ClickHouseClientType;
+use crate::db::clickhouse::clickhouse_client::{ClickHouseClientType, SettingsQueryResponse};
 use crate::error::DelayedError;
 use crate::error::DisplayOrDebugGateway;
 use crate::error::Error;
@@ -309,6 +309,63 @@ impl ClickHouseClient for ProductionClickHouseClient {
                 message: response_body,
             })),
         }
+    }
+
+    async fn run_query_with_settings(
+        &self,
+        query: String,
+        settings: &HashMap<&str, &str>,
+        max_response_bytes: usize,
+    ) -> Result<SettingsQueryResponse, DelayedError> {
+        let mut database_url = Url::parse(&self.sanitized_database_url).map_err(|e| DelayedError::new(ErrorDetails::ClickHouseQuery { message: format!("Error parsing ClickHouse URL: {e}. This should never happen. Please submit a bug report at https://github.com/tensorzero/tensorzero/issues/new") }))?;
+        for (key, value) in settings {
+            database_url.query_pairs_mut().append_pair(key, value);
+        }
+        let mut res = self
+            .client
+            .post(database_url)
+            .body(query)
+            .send()
+            .await
+            .map_err(|e| {
+                DelayedError::new(ErrorDetails::ClickHouseQuery {
+                    message: DisplayOrDebugGateway::new(e).to_string(),
+                })
+            })?;
+        let status = res.status();
+        let has_exception_code = res.headers().contains_key("x-clickhouse-exception-code");
+        let format = res
+            .headers()
+            .get("x-clickhouse-format")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+
+        let mut body = Vec::new();
+        loop {
+            let chunk = res.chunk().await.map_err(|e| {
+                DelayedError::new(ErrorDetails::ClickHouseQuery {
+                    message: DisplayOrDebugGateway::new(e).to_string(),
+                })
+            })?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            if body.len() + chunk.len() > max_response_bytes {
+                return Ok(SettingsQueryResponse::ResponseTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&body).into_owned();
+
+        if status == reqwest::StatusCode::OK {
+            return Ok(SettingsQueryResponse::Success { body, format });
+        }
+        if has_exception_code {
+            return Ok(SettingsQueryResponse::QueryException { message: body });
+        }
+        Err(DelayedError::new(ErrorDetails::ClickHouseQuery {
+            message: format!("ClickHouse request failed with status {status}: {body}"),
+        }))
     }
 
     async fn run_query_with_external_data(

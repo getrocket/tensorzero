@@ -6,6 +6,7 @@ use mimalloc::MiMalloc;
 use secrecy::ExposeSecret;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::types::chrono::{DateTime, Utc};
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::future::{Future, IntoFuture};
 use std::io::ErrorKind;
@@ -20,8 +21,10 @@ use tracing::Level;
 
 use autopilot_worker::{AutopilotWorkerConfig, AutopilotWorkerHandle, spawn_autopilot_worker};
 use durable_tools::{EmbeddedClient, WorkerOptions};
+use evaluations::batch::score_pending_batch_evaluations;
 use tensorzero_auth::constants::{DEFAULT_ORGANIZATION, DEFAULT_WORKSPACE};
 use tensorzero_core::config::{Config, ConfigFileGlob, unwritten::UnwrittenConfig};
+use tensorzero_core::db::clickhouse::clickhouse_client::ClickHouseClientType;
 use tensorzero_core::db::clickhouse::migration_manager::manual_run_clickhouse_migrations;
 use tensorzero_core::db::delegating_connection::PrimaryDatastore;
 use tensorzero_core::db::postgres::postgres_setup::{
@@ -30,11 +33,18 @@ use tensorzero_core::db::postgres::postgres_setup::{
 };
 use tensorzero_core::db::postgres::{PostgresConnectionInfo, manual_run_postgres_migrations};
 use tensorzero_core::db::valkey::ValkeyConnectionInfo;
+use tensorzero_core::endpoints::batch_inference::poll_open_batches;
 use tensorzero_core::endpoints::status::TENSORZERO_VERSION;
 use tensorzero_core::error::{self, Error, ErrorDetails, IMPOSSIBLE_ERROR_MESSAGE};
 use tensorzero_core::feature_flags;
 use tensorzero_core::observability;
-use tensorzero_core::utils::gateway;
+#[expect(
+    clippy::disallowed_types,
+    reason = "the batch evaluation poller loads the latest config on every tick"
+)]
+use tensorzero_core::utils::gateway::SwappableAppStateData;
+use tensorzero_core::utils::gateway::{self, ResolvedAppStateData};
+use tokio_util::sync::CancellationToken;
 
 mod cli;
 mod router;
@@ -326,6 +336,56 @@ async fn handle_disable_api_key(public_id: &str) -> Result<(), Box<dyn std::erro
     tracing::info!("Deleted API key {public_id} at {disabled_time}");
 
     Ok(())
+}
+
+const BATCH_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+async fn run_batch_poll_tick(app_state: ResolvedAppStateData) {
+    let polled_eval_batch_ids =
+        if app_state.clickhouse_connection_info.client_type() == ClickHouseClientType::Disabled {
+            HashSet::new()
+        } else {
+            match Box::pin(score_pending_batch_evaluations(app_state.clone())).await {
+                Ok(batch_ids) => batch_ids,
+                Err(e) => {
+                    tracing::error!("Failed to score pending batch evaluation runs: {e}");
+                    HashSet::new()
+                }
+            }
+        };
+
+    if app_state.primary_datastore != PrimaryDatastore::Disabled
+        && app_state.config.gateway.observability.writes_enabled()
+        && app_state.config.gateway.relay.is_none()
+        && let Err(e) = Box::pin(poll_open_batches(&app_state, &polled_eval_batch_ids)).await
+    {
+        tracing::error!("Failed to poll open batch inferences: {e}");
+    }
+}
+
+/// Scores pending batch evaluation runs and polls remaining open batches every
+/// `BATCH_POLL_INTERVAL` until shutdown. Evaluation runs go first so their batches are polled
+/// once per tick (and any poll error is recorded on the run), and the open-batch pass skips them.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the poller loads the latest config on every tick"
+)]
+async fn run_batch_poller(app_state: SwappableAppStateData, shutdown_token: CancellationToken) {
+    let mut interval = tokio::time::interval(BATCH_POLL_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown_token.cancelled() => return,
+            _ = interval.tick() => {}
+        }
+        // A run interrupted by shutdown stays pending and is retried on the next start.
+        tokio::select! {
+            biased;
+            () = shutdown_token.cancelled() => return,
+            () = run_batch_poll_tick(app_state.load_latest()) => {}
+        }
+    }
 }
 
 async fn validate_postgres_extensions_for_postgres_primary(
@@ -664,6 +724,22 @@ async fn run() -> Result<(), ExitCode> {
     let actual_bind_address = listener
         .local_addr()
         .log_err_pretty("Failed to get bind address from listener")?;
+
+    // Score pending batch evaluation runs and poll open batches
+    if gateway_handle.app_state.primary_datastore() != PrimaryDatastore::Disabled
+        || gateway_handle
+            .app_state
+            .clickhouse_connection_info()
+            .client_type()
+            != ClickHouseClientType::Disabled
+    {
+        let app_state = gateway_handle.app_state.clone();
+        let token = gateway_handle.app_state.shutdown_token.clone();
+        gateway_handle
+            .app_state
+            .deferred_tasks
+            .spawn(async move { run_batch_poller(app_state, token).await });
+    }
 
     // Print the bind address
     tracing::info!("TensorZero Gateway is listening on {actual_bind_address}");

@@ -22,8 +22,8 @@ use crate::error::{
 use crate::http::{TensorZeroEventSource, TensorzeroHttpClient, TensorzeroResponseWrapper};
 use crate::inference::InferenceProvider;
 use crate::inference::types::batch::{
-    BatchRequestRow, BatchStatus, PollBatchInferenceResponse, ProviderBatchInferenceOutput,
-    ProviderBatchInferenceResponse,
+    BatchRequestRow, BatchStatus, CollectBatchInferenceResponse, PollBatchInferenceResponse,
+    ProviderBatchInferenceOutput, ProviderBatchInferenceResponse,
 };
 use crate::inference::types::chat_completion_inference_params::{
     ChatCompletionInferenceParamsV2, ServiceTier, warn_inference_parameter_not_supported,
@@ -571,17 +571,7 @@ impl InferenceProvider for AnthropicProvider {
             .credentials
             .get_api_key(dynamic_api_keys)
             .map_err(|e| e.log())?;
-        let batch_params: AnthropicBatchParams = serde_json::from_value(
-            batch_request.batch_params.clone().into_owned(),
-        )
-        .map_err(|e| {
-            Error::new(ErrorDetails::Serialization {
-                message: format!(
-                    "Error deserializing batch params: {}",
-                    DisplayOrDebugGateway::new(e)
-                ),
-            })
-        })?;
+        let batch_params = parse_batch_params(batch_request)?;
 
         let request_url = self.batches_url(Some(&batch_params.batch_id))?;
         let raw_request = request_url.to_string();
@@ -634,14 +624,31 @@ impl InferenceProvider for AnthropicProvider {
                 raw_response,
             });
         }
+        if batch.results_url.is_none() {
+            return Err(missing_results_url_error(raw_request, raw_response));
+        }
+        Ok(PollBatchInferenceResponse::Ready {
+            raw_request,
+            raw_response,
+        })
+    }
+
+    async fn collect_batch_inference<'a>(
+        &'a self,
+        batch_request: &'a BatchRequestRow<'a>,
+        raw_request: String,
+        raw_response: String,
+        http_client: &'a TensorzeroHttpClient,
+        dynamic_api_keys: &'a InferenceCredentials,
+    ) -> Result<CollectBatchInferenceResponse, Error> {
+        let api_key = self
+            .credentials
+            .get_api_key(dynamic_api_keys)
+            .map_err(|e| e.log())?;
+        let batch_params = parse_batch_params(batch_request)?;
+        let batch = parse_batch_response(&raw_request, &raw_response)?;
         let Some(results_url) = batch.results_url else {
-            return Err(Error::new(ErrorDetails::InferenceServer {
-                message: "Anthropic batch ended without a `results_url`".to_string(),
-                raw_request: Some(raw_request),
-                raw_response: Some(raw_response),
-                provider_type: PROVIDER_TYPE.to_string(),
-                api_type: ApiType::ChatCompletions,
-            }));
+            return Err(missing_results_url_error(raw_request, raw_response));
         };
 
         let results = http_client
@@ -685,8 +692,29 @@ impl InferenceProvider for AnthropicProvider {
                 },
             )
             .await?;
-        Ok(PollBatchInferenceResponse::Completed(batch_response))
+        Ok(CollectBatchInferenceResponse::Completed(batch_response))
     }
+}
+
+fn parse_batch_params(batch_request: &BatchRequestRow<'_>) -> Result<AnthropicBatchParams, Error> {
+    serde_json::from_value(batch_request.batch_params.clone().into_owned()).map_err(|e| {
+        Error::new(ErrorDetails::Serialization {
+            message: format!(
+                "Error deserializing batch params: {}",
+                DisplayOrDebugGateway::new(e)
+            ),
+        })
+    })
+}
+
+fn missing_results_url_error(raw_request: String, raw_response: String) -> Error {
+    Error::new(ErrorDetails::InferenceServer {
+        message: "Anthropic batch ended without a `results_url`".to_string(),
+        raw_request: Some(raw_request),
+        raw_response: Some(raw_response),
+        provider_type: PROVIDER_TYPE.to_string(),
+        api_type: ApiType::ChatCompletions,
+    })
 }
 
 #[derive(Serialize)]

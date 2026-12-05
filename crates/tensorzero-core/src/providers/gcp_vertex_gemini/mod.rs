@@ -38,8 +38,8 @@ use crate::error::{
 use crate::http::{TensorZeroEventSource, TensorzeroHttpClient};
 use crate::inference::InferenceProvider;
 use crate::inference::types::batch::{
-    BatchRequestRow, BatchStatus, PollBatchInferenceResponse, ProviderBatchInferenceOutput,
-    ProviderBatchInferenceResponse,
+    BatchRequestRow, BatchStatus, CollectBatchInferenceResponse, PollBatchInferenceResponse,
+    ProviderBatchInferenceOutput, ProviderBatchInferenceResponse,
 };
 use crate::inference::types::chat_completion_inference_params::{
     ChatCompletionInferenceParamsV2, warn_inference_parameter_not_supported,
@@ -1554,29 +1554,17 @@ impl InferenceProvider for GCPVertexGeminiProvider {
                 raw_response,
             }),
             GCPVertexJobState::Succeeded | GCPVertexJobState::PartiallySucceeded => {
-                let output_info = response.output_info.ok_or_else(|| {
-                    Error::new(ErrorDetails::InferenceServer {
-                        message: format!(
-                            "GCP Vertex Gemini batch response has no output info in state {:?}",
-                            response.state
-                        ),
-                        raw_request: Some(raw_request.clone()),
-                        raw_response: Some(raw_response.clone()),
-                        provider_type: PROVIDER_TYPE.to_string(),
-                        api_type: ApiType::ChatCompletions,
-                    })
-                })?;
-                let batch_response = self
-                    .collect_finished_batch(
-                        output_info,
+                if response.output_info.is_none() {
+                    return Err(missing_output_info_error(
+                        &response,
                         raw_request,
                         raw_response,
-                        &self.credentials,
-                        dynamic_api_keys,
-                        batch_request,
-                    )
-                    .await?;
-                Ok(PollBatchInferenceResponse::Completed(batch_response))
+                    ));
+                }
+                Ok(PollBatchInferenceResponse::Ready {
+                    raw_request,
+                    raw_response,
+                })
             }
             GCPVertexJobState::Failed
             | GCPVertexJobState::Cancelling
@@ -1588,6 +1576,61 @@ impl InferenceProvider for GCPVertexGeminiProvider {
             }),
         }
     }
+
+    async fn collect_batch_inference<'a>(
+        &'a self,
+        batch_request: &'a BatchRequestRow<'a>,
+        raw_request: String,
+        raw_response: String,
+        _http_client: &'a TensorzeroHttpClient,
+        dynamic_api_keys: &'a InferenceCredentials,
+    ) -> Result<CollectBatchInferenceResponse, Error> {
+        let response =
+            serde_json::from_str::<GCPVertexBatchResponse>(&raw_response).map_err(|e| {
+                Error::new(ErrorDetails::InferenceServer {
+                    message: format!("Error parsing JSON response: {e}: {raw_response}"),
+                    provider_type: PROVIDER_TYPE.to_string(),
+                    api_type: ApiType::ChatCompletions,
+                    raw_request: Some(raw_request.clone()),
+                    raw_response: Some(raw_response.clone()),
+                })
+            })?;
+        let Some(output_info) = response.output_info else {
+            return Err(missing_output_info_error(
+                &response,
+                raw_request,
+                raw_response,
+            ));
+        };
+        let batch_response = self
+            .collect_finished_batch(
+                output_info,
+                raw_request,
+                raw_response,
+                &self.credentials,
+                dynamic_api_keys,
+                batch_request,
+            )
+            .await?;
+        Ok(CollectBatchInferenceResponse::Completed(batch_response))
+    }
+}
+
+fn missing_output_info_error(
+    response: &GCPVertexBatchResponse,
+    raw_request: String,
+    raw_response: String,
+) -> Error {
+    Error::new(ErrorDetails::InferenceServer {
+        message: format!(
+            "GCP Vertex Gemini batch response has no output info in state {:?}",
+            response.state
+        ),
+        raw_request: Some(raw_request),
+        raw_response: Some(raw_response),
+        provider_type: PROVIDER_TYPE.to_string(),
+        api_type: ApiType::ChatCompletions,
+    })
 }
 
 fn stream_gcp_vertex_gemini(

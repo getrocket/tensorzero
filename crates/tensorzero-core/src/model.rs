@@ -58,8 +58,8 @@ use tensorzero_types::{UninitializedCostConfig, UninitializedUnifiedCostConfig};
 use crate::inference::WrappedProvider;
 use crate::inference::types::ProviderInferenceResponseExt;
 use crate::inference::types::batch::{
-    BatchRequestRow, PollBatchInferenceResponse, StartBatchModelInferenceResponse,
-    StartBatchProviderInferenceResponse,
+    BatchRequestRow, CollectBatchInferenceResponse, PollBatchInferenceResponse,
+    StartBatchModelInferenceResponse, StartBatchProviderInferenceResponse,
 };
 use crate::inference::types::extra_body::ExtraBodyConfig;
 use crate::inference::types::extra_headers::ExtraHeadersConfig;
@@ -3492,6 +3492,239 @@ impl ModelProvider {
             ProviderConfig::Dummy(provider) => {
                 provider
                     .poll_batch_inference(batch_request, http_client, dynamic_api_keys)
+                    .await
+            }
+        }
+    }
+
+    pub async fn collect_batch_inference<'a>(
+        &self,
+        batch_request: &'a BatchRequestRow<'_>,
+        raw_request: String,
+        raw_response: String,
+        http_client: &'a TensorzeroHttpClient,
+        dynamic_api_keys: &'a InferenceCredentials,
+    ) -> Result<CollectBatchInferenceResponse, Error> {
+        match &self.config {
+            ProviderConfig::Anthropic(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::AWSBedrock(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::AWSSagemaker(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::Azure(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::Fireworks(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::GCPVertexAnthropic(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::GCPVertexGemini(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::GoogleAIStudioGemini(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::Groq(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::Hyperbolic(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::Mistral(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::OpenAI(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::OpenRouter(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::TGI(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::Together(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::SGLang(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::VLLM(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::XAI(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            ProviderConfig::DeepSeek(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
+                    .await
+            }
+            #[cfg(any(test, feature = "e2e_tests"))]
+            ProviderConfig::Dummy(provider) => {
+                provider
+                    .collect_batch_inference(
+                        batch_request,
+                        raw_request,
+                        raw_response,
+                        http_client,
+                        dynamic_api_keys,
+                    )
                     .await
             }
         }

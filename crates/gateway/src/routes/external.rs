@@ -101,6 +101,14 @@ fn build_datasets_routes() -> Router<SwappableAppStateData> {
             post(endpoints::datasets::v1::create_from_inferences_handler),
         )
         .route(
+            "/v1/datasets/{dataset_name}/inferences",
+            post(super::dataset_inferences::run_dataset_inferences_handler),
+        )
+        .route(
+            "/v1/datasets/preview_clickhouse_query",
+            post(endpoints::datasets::v1::preview_clickhouse_query_handler),
+        )
+        .route(
             "/v1/datasets/{dataset_name}/list_datapoints",
             post(endpoints::datasets::v1::list_datapoints_handler),
         )

@@ -4,6 +4,7 @@ use enum_map::Enum;
 /// This will be used to implement per-table ClickHouse write batching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Enum)]
 pub enum TableName {
+    BatchEvaluationRun,
     BatchModelInference,
     BatchRequest,
     ChatInference,
@@ -24,6 +25,7 @@ pub enum TableName {
 impl TableName {
     pub fn as_str(self) -> &'static str {
         match self {
+            TableName::BatchEvaluationRun => "BatchEvaluationRun",
             TableName::BatchModelInference => "BatchModelInference",
             TableName::BatchRequest => "BatchRequest",
             TableName::ChatInference => "ChatInference",

@@ -12,6 +12,8 @@ import type {
   ApplyConfigTomlRequest,
   ApplyConfigTomlResponse,
   AutopilotStatusResponse,
+  BatchEvaluationRunStatusResponse,
+  BatchInferenceStatusFilter,
   CacheEnabledMode,
   CloneDatapointsResponse,
   CountFeedbackByTargetIdResponse,
@@ -36,6 +38,7 @@ import type {
   EvaluationRunStatsResponse,
   FeedbackRow,
   FunctionInferenceCount,
+  GetBatchInferenceResponse,
   GetConfigTomlResponse,
   GetDatapointCountResponse,
   GetDatapointsRequest,
@@ -69,6 +72,7 @@ import type {
   InferenceCountResponse,
   InferenceWithFeedbackCountResponse,
   LatestFeedbackIdByMetricResponse,
+  ListBatchInferencesResponse,
   ListDatapointsRequest,
   ListDatasetsResponse,
   ListEpisodesResponse,
@@ -79,7 +83,12 @@ import type {
   ListWorkflowEvaluationRunEpisodesByTaskNameResponse,
   ListWorkflowEvaluationRunsResponse,
   MetricsWithFeedbackResponse,
+  PreviewClickhouseQueryRequest,
+  PreviewClickhouseQueryResponse,
+  RunDatasetInferencesRequest,
   RunEvaluationRequest,
+  StartBatchEvaluationOutput,
+  StartDatasetBatchInferenceOutput,
   SearchEvaluationRunsResponse,
   SearchWorkflowEvaluationRunsResponse,
   StatusResponse,
@@ -1003,6 +1012,28 @@ export class TensorZeroClient extends BaseTensorZeroClient {
       this.handleHttpError({ message, response });
     }
     return (await response.json()) as CreateDatapointsResponse;
+  }
+
+  /**
+   * Counts the inference IDs a ClickHouse query returns, applying the same validation
+   * as creating datapoints from a `clickhouse_query` request.
+   * @param request - The request containing the ClickHouse query
+   * @returns A promise that resolves with the number of inference IDs
+   * @throws Error if the request fails
+   */
+  async previewClickhouseQuery(
+    request: PreviewClickhouseQueryRequest,
+  ): Promise<PreviewClickhouseQueryResponse> {
+    const endpoint = "/v1/datasets/preview_clickhouse_query";
+    const response = await this.fetch(endpoint, {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return (await response.json()) as PreviewClickhouseQueryResponse;
   }
 
   /**
@@ -1960,6 +1991,185 @@ export class TensorZeroClient extends BaseTensorZeroClient {
       this.handleHttpError({ message, response });
     }
     return (await response.json()) as OptimizationJobInfo;
+  }
+
+  /**
+   * Starts an evaluation whose inferences go through one provider batch.
+   * The gateway scores the run once the batch completes; `concurrency`,
+   * `inference_cache` and `precision_targets` do not apply.
+   * @param request - The evaluation to run
+   * @returns The evaluation run id, batch id and number of datapoints
+   * @throws Error if the request fails
+   */
+  async runBatchEvaluation(
+    request: RunEvaluationRequest,
+  ): Promise<StartBatchEvaluationOutput> {
+    const response = await this.fetch("/internal/evaluations/run_batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return (await response.json()) as StartBatchEvaluationOutput;
+  }
+
+  /**
+   * Gets the status of a batch evaluation run.
+   * @param evaluationRunId - The evaluation run UUID
+   * @returns The run's status, or null when the run is not a batch run
+   * @throws Error if the request fails
+   */
+  async getBatchEvaluationRun(
+    evaluationRunId: string,
+  ): Promise<BatchEvaluationRunStatusResponse | null> {
+    const endpoint = `/internal/evaluations/batch_runs/${encodeURIComponent(evaluationRunId)}`;
+    const response = await this.fetch(endpoint, { method: "GET" });
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return (await response.json()) as BatchEvaluationRunStatusResponse | null;
+  }
+
+  /**
+   * Lists batch inferences, newest first, with cursor-based pagination and filtering.
+   * @param params - Optional pagination and filter parameters
+   * @param params.before - Cursor to fetch batches before this batch ID (mutually exclusive with after)
+   * @param params.after - Cursor to fetch batches after this batch ID (mutually exclusive with before)
+   * @param params.limit - Maximum number of batches to return
+   * @param params.function_name - Optional function name to filter by
+   * @param params.variant_name - Optional variant name to filter by
+   * @param params.model_name - Optional model name to filter by
+   * @param params.status - Optional status filter
+   * @returns A promise that resolves with the batch inferences
+   * @throws Error if the request fails
+   */
+  async listBatchInferences(params?: {
+    before?: string;
+    after?: string;
+    limit?: number;
+    function_name?: string;
+    variant_name?: string;
+    model_name?: string;
+    status?: BatchInferenceStatusFilter;
+  }): Promise<ListBatchInferencesResponse> {
+    const searchParams = new URLSearchParams();
+    if (params?.before) {
+      searchParams.append("before", params.before);
+    }
+    if (params?.after) {
+      searchParams.append("after", params.after);
+    }
+    if (params?.limit !== undefined) {
+      searchParams.append("limit", params.limit.toString());
+    }
+    if (params?.function_name) {
+      searchParams.append("function_name", params.function_name);
+    }
+    if (params?.variant_name) {
+      searchParams.append("variant_name", params.variant_name);
+    }
+    if (params?.model_name) {
+      searchParams.append("model_name", params.model_name);
+    }
+    if (params?.status) {
+      searchParams.append("status", params.status);
+    }
+    const queryString = searchParams.toString();
+    const endpoint = `/internal/batch_inferences${queryString ? `?${queryString}` : ""}`;
+
+    const response = await this.fetch(endpoint, { method: "GET" });
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return (await response.json()) as ListBatchInferencesResponse;
+  }
+
+  /**
+   * Gets a batch inference with its status history and a page of its inferences.
+   * @param batchId - The batch UUID
+   * @param params - Pagination parameters for the inference list
+   * @param params.limit - Maximum number of inferences to return
+   * @param params.offset - Number of inferences to skip
+   * @returns The batch inference with its status history and inferences
+   * @throws Error if the request fails, with status 404 for an unknown batch
+   */
+  async getBatchInference(
+    batchId: string,
+    params: { limit: number; offset: number },
+  ): Promise<GetBatchInferenceResponse> {
+    const searchParams = new URLSearchParams();
+    searchParams.append("limit", params.limit.toString());
+    searchParams.append("offset", params.offset.toString());
+    const endpoint = `/internal/batch_inferences/${encodeURIComponent(batchId)}?${searchParams.toString()}`;
+
+    const response = await this.fetch(endpoint, { method: "GET" });
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return (await response.json()) as GetBatchInferenceResponse;
+  }
+
+  /**
+   * Starts a provider batch inference over a dataset's datapoints for a chosen
+   * function and variant without creating evaluation run records.
+   */
+  async startDatasetBatchInference(
+    datasetName: string,
+    request: Omit<RunDatasetInferencesRequest, "mode">,
+  ): Promise<StartDatasetBatchInferenceOutput> {
+    const response = await this.fetch(
+      `/v1/datasets/${encodeURIComponent(datasetName)}/inferences`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...request,
+          mode: "batch",
+        } satisfies RunDatasetInferencesRequest),
+      },
+    );
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return (await response.json()) as StartDatasetBatchInferenceOutput;
+  }
+
+  /**
+   * Starts live dataset inferences over SSE and returns the raw gateway
+   * streaming `Response` so API routes can proxy events incrementally.
+   */
+  async runDatasetLiveInferencesStream(
+    datasetName: string,
+    request: Omit<RunDatasetInferencesRequest, "mode">,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const response = await this.fetch(
+      `/v1/datasets/${encodeURIComponent(datasetName)}/inferences`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
+        body: JSON.stringify({
+          ...request,
+          mode: "live",
+        } satisfies RunDatasetInferencesRequest),
+        signal,
+      },
+    );
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return response;
   }
 
   /**

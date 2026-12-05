@@ -13,7 +13,7 @@ import {
   SidebarCollapse,
   SidebarExpand,
 } from "~/components/icons/Icons";
-import { FileCode2, KeyRound, LayoutGrid, Plus } from "lucide-react";
+import { FileCode2, KeyRound, Layers, LayoutGrid, Plus } from "lucide-react";
 import {
   Sidebar,
   SidebarContent,
@@ -61,6 +61,11 @@ const navigation: NavigationSection[] = [
         title: "Episodes",
         url: "/observability/episodes",
         icon: Episodes,
+      },
+      {
+        title: "Batch Inferences",
+        url: "/observability/batches",
+        icon: Layers,
       },
       {
         title: "Functions",
