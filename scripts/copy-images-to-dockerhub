@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Copies the multi-arch gateway and UI images CodeBuild pushed to ECR (`tensorzero/<image>:<version>`)
+# to Docker Hub as `getrocket/t0-<image>:<version>`, registry to registry, without pulling layers.
+# Needs AWS credentials that can read the ECR repositories and a Docker Hub account that can push
+# to `getrocket` (`docker login` reuses stored credentials, else prompts). `<version>` is the first
+# argument, else the version in `crates/Cargo.toml`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+VERSION=${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' crates/Cargo.toml | head -1)}
+REGION=${AWS_DEFAULT_REGION:-us-west-2}
+ECR_REGISTRY=$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$REGION.amazonaws.com
+
+aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+docker login
+
+for image in gateway ui; do
+    source=$ECR_REGISTRY/tensorzero/$image:$VERSION
+    target=docker.io/getrocket/t0-$image:$VERSION
+    echo "Copying $source to $target"
+    docker buildx imagetools create -t "$target" "$source"
+    docker buildx imagetools inspect "$target"
+done
