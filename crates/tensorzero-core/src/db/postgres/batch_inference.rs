@@ -221,6 +221,23 @@ impl BatchInferenceQueries for PostgresConnectionInfo {
         build_batch_request_detail(latest, history, inference_count, None, inferences).map(Some)
     }
 
+    async fn list_open_batch_ids(
+        &self,
+        max_age_days: u32,
+        stale_collecting_hours: u32,
+    ) -> Result<Vec<Uuid>, Error> {
+        let pool = self.get_pool_result().map_err(|e| e.log())?;
+        let mut qb = build_list_open_batch_ids_query(max_age_days, stale_collecting_hours)?;
+        qb.build_query_scalar::<Uuid>()
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                Error::new(ErrorDetails::PostgresQuery {
+                    message: format!("Failed to list open batch ids: {e}"),
+                })
+            })
+    }
+
     // ===== Write methods =====
 
     async fn write_batch_request(&self, row: &BatchRequestRow<'_>) -> Result<(), Error> {
@@ -832,6 +849,57 @@ fn build_list_batch_requests_query(
     qb
 }
 
+/// Builds a query returning ids of batches created within `max_age_days` whose newest status
+/// is `pending`, or `collecting` with last update at or before `stale_collecting_hours` ago.
+fn build_list_open_batch_ids_query(
+    max_age_days: u32,
+    stale_collecting_hours: u32,
+) -> Result<QueryBuilder<sqlx::Postgres>, Error> {
+    let max_age_days = i32::try_from(max_age_days).map_err(|e| {
+        Error::new(ErrorDetails::PostgresQuery {
+            message: format!("max_age_days does not fit in i32: {e}"),
+        })
+    })?;
+    let stale_collecting_hours = i32::try_from(stale_collecting_hours).map_err(|e| {
+        Error::new(ErrorDetails::PostgresQuery {
+            message: format!("stale_collecting_hours does not fit in i32: {e}"),
+        })
+    })?;
+
+    let mut qb = QueryBuilder::new(
+        r"
+        SELECT latest.batch_id
+        FROM (
+            SELECT DISTINCT ON (br.batch_id)
+                br.batch_id,
+                br.status,
+                MIN(br.created_at) OVER (PARTITION BY br.batch_id) AS created_at,
+                br.created_at AS last_updated_at
+            FROM tensorzero.batch_requests br
+            ORDER BY br.batch_id, br.created_at DESC, br.id DESC
+        ) latest
+        WHERE latest.created_at >= NOW() - make_interval(days => ",
+    );
+    qb.push_bind(max_age_days);
+    qb.push(
+        r")
+        AND (
+            latest.status = 'pending'
+            OR (
+                latest.status = 'collecting'
+                AND latest.last_updated_at <= NOW() - make_interval(hours => ",
+    );
+    qb.push_bind(stale_collecting_hours);
+    qb.push(
+        r")
+            )
+        )
+        ORDER BY latest.batch_id ASC",
+    );
+
+    Ok(qb)
+}
+
 // =====================================================================
 // FromRow implementations for batch data
 // =====================================================================
@@ -1177,7 +1245,7 @@ mod list_batch_requests_query_tests {
     use googletest::prelude::*;
     use uuid::Uuid;
 
-    use super::build_list_batch_requests_query;
+    use super::{build_list_batch_requests_query, build_list_open_batch_ids_query};
     use crate::db::batch_inference::{BatchInferenceStatusFilter, ListBatchRequestsParams};
     use crate::db::inferences::PaginationParams;
     use crate::db::test_helpers::{assert_query_contains, assert_query_equals};
@@ -1286,6 +1354,35 @@ mod list_batch_requests_query_tests {
         assert_query_contains(
             &status_sql(BatchInferenceStatusFilter::All),
             "FROM tensorzero.batch_requests br WHERE 1=1 ORDER BY br.batch_id, br.created_at DESC, br.id DESC ) latest WHERE 1=1 ORDER BY latest.batch_id DESC LIMIT $1",
+        );
+    }
+
+    #[gtest]
+    fn list_open_batch_ids_applies_age_and_stale_collecting_cutoffs() {
+        let qb = build_list_open_batch_ids_query(3, 1).expect("query should build");
+        assert_query_equals(
+            qb.sql().as_str(),
+            r"
+            SELECT latest.batch_id
+            FROM (
+                SELECT DISTINCT ON (br.batch_id)
+                    br.batch_id,
+                    br.status,
+                    MIN(br.created_at) OVER (PARTITION BY br.batch_id) AS created_at,
+                    br.created_at AS last_updated_at
+                FROM tensorzero.batch_requests br
+                ORDER BY br.batch_id, br.created_at DESC, br.id DESC
+            ) latest
+            WHERE latest.created_at >= NOW() - make_interval(days => $1)
+            AND (
+                latest.status = 'pending'
+                OR (
+                    latest.status = 'collecting'
+                    AND latest.last_updated_at <= NOW() - make_interval(hours => $2)
+                )
+            )
+            ORDER BY latest.batch_id ASC
+            ",
         );
     }
 }

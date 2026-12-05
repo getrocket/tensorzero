@@ -14,6 +14,12 @@ use crate::error::{Error, ErrorDetails};
 use crate::inference::types::FinishReason;
 use crate::inference::types::batch::{BatchModelInferenceRow, BatchRequestRow, BatchStatus};
 
+/// Maximum age (in days) of an open batch returned for background polling.
+pub const OPEN_BATCH_MAX_AGE_DAYS: u32 = 3;
+
+/// Age (in hours) after which a `collecting` batch is considered stale and retried.
+pub const STALE_COLLECTING_AGE_HOURS: u32 = 1;
+
 /// Status filter for listing batch inferences.
 /// `active` is a `collecting` batch or a `pending` batch updated within the last hour;
 /// `stale` is a `pending` batch with no update for more than an hour.
@@ -204,6 +210,15 @@ pub trait BatchInferenceQueries {
         limit: u32,
         offset: u32,
     ) -> Result<Option<BatchRequestDetail>, Error>;
+
+    /// Returns the ids of open batches that should be polled: batches created within the last
+    /// `max_age_days` days whose latest status is `pending`, or `collecting` with last update
+    /// older than `stale_collecting_hours` hours.
+    async fn list_open_batch_ids(
+        &self,
+        max_age_days: u32,
+        stale_collecting_hours: u32,
+    ) -> Result<Vec<Uuid>, Error>;
 
     // ===== Write methods =====
 

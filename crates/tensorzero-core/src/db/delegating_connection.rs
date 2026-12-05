@@ -691,6 +691,16 @@ impl BatchInferenceQueries for DelegatingDatabaseConnection {
             .await
     }
 
+    async fn list_open_batch_ids(
+        &self,
+        max_age_days: u32,
+        stale_collecting_hours: u32,
+    ) -> Result<Vec<Uuid>, Error> {
+        self.get_database()
+            .list_open_batch_ids(max_age_days, stale_collecting_hours)
+            .await
+    }
+
     async fn write_batch_request(&self, row: &BatchRequestRow<'_>) -> Result<(), Error> {
         self.get_database().write_batch_request(row).await
     }

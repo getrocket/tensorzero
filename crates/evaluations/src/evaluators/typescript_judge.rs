@@ -14,15 +14,18 @@
 
 #[cfg(feature = "ts-executor-pool")]
 mod imp {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::Duration;
 
     use anyhow::Result;
+    use serde::Serialize;
     use serde_json::Value;
     use tensorzero_core::client::{InferenceResponse, Input};
     use tensorzero_core::endpoints::datasets::Datapoint;
     use tensorzero_core::endpoints::inference::InferenceResponse as CoreInferenceResponse;
     use tensorzero_core::evaluations::{TypescriptJudgeConfig, TypescriptJudgeOutputType};
+    use tensorzero_core::inference::types::ContentBlockChatOutput;
     use ts_executor_pool::ExtraInferenceTags;
     use ts_executor_pool::runtime::RlmPool;
     use ts_executor_pool::tensorzero_client::{PoolInferenceParams, TensorZeroClient};
@@ -105,6 +108,32 @@ mod imp {
         }
     }
 
+    /// Read-only global name used to pass serialized evaluator parameters into
+    /// the SES compartment outside `Compartment.evaluate()` source transforms.
+    const EVALUATOR_PARAMS_JSON_GLOBAL: &str = "__t0_params_json";
+
+    #[derive(Serialize)]
+    struct JsonTextBlock<'a> {
+        #[serde(rename = "type")]
+        block_type: &'static str,
+        text: &'a str,
+    }
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum EvaluatorOutputPayload<'a> {
+        Chat(&'a [ContentBlockChatOutput]),
+        JsonText([JsonTextBlock<'a>; 1]),
+    }
+
+    #[derive(Serialize)]
+    struct EvaluatorParamsPayload<'a> {
+        input: &'a Input,
+        output: EvaluatorOutputPayload<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reference_output: Option<EvaluatorOutputPayload<'a>>,
+    }
+
     /// Compose the full ambient declarations passed to the TS typechecker.
     ///
     /// Pieces, in order:
@@ -131,7 +160,8 @@ mod imp {
                 input: Input;\n\
                 output: ContentBlockChatOutput[];\n\
                 reference_output?: ContentBlockChatOutput[];\n\
-             }}\n",
+             }}\n\
+             declare const {EVALUATOR_PARAMS_JSON_GLOBAL}: string;\n",
             input = tensorzero_ts_types::INPUT.as_str(),
             content = tensorzero_ts_types::CONTENT_BLOCK_CHAT_OUTPUT.as_str(),
         )
@@ -144,67 +174,49 @@ mod imp {
         config: &TypescriptJudgeConfig,
         executor: &TypescriptJudgeExecutor,
     ) -> Result<Option<Value>> {
-        // 1. Serialize input and output as JSON
-        let input_json = serde_json::to_string(input)?;
-        let output_json = match inference_response {
-            InferenceResponse::Chat(chat) => serde_json::to_string(&chat.content)?,
+        let output = match inference_response {
+            InferenceResponse::Chat(chat) => EvaluatorOutputPayload::Chat(&chat.content),
             InferenceResponse::Json(json_resp) => {
                 // Wrap JSON output as a single text content block for a consistent interface
                 let raw = json_resp.output.raw.as_deref().unwrap_or("");
-                let text_block = serde_json::json!([{
-                    "type": "text",
-                    "text": raw
-                }]);
-                serde_json::to_string(&text_block)?
+                EvaluatorOutputPayload::JsonText([JsonTextBlock {
+                    block_type: "text",
+                    text: raw,
+                }])
             }
         };
 
-        // 2. Serialize the datapoint's reference output (if any), matching the
-        //    wire format of `output` so user evaluators can compare them
-        //    directly.
-        let reference_output_json = match datapoint {
-            Datapoint::Chat(chat_dp) => chat_dp
-                .output
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?,
-            Datapoint::Json(json_dp) => json_dp
-                .output
-                .as_ref()
-                .map(|output| {
-                    let raw = output.raw.as_deref().unwrap_or("");
-                    let text_block = serde_json::json!([{
-                        "type": "text",
-                        "text": raw
-                    }]);
-                    serde_json::to_string(&text_block)
-                })
-                .transpose()?,
+        let reference_output = match datapoint {
+            Datapoint::Chat(chat_dp) => chat_dp.output.as_deref().map(EvaluatorOutputPayload::Chat),
+            Datapoint::Json(json_dp) => json_dp.output.as_ref().map(|output| {
+                let raw = output.raw.as_deref().unwrap_or("");
+                EvaluatorOutputPayload::JsonText([JsonTextBlock {
+                    block_type: "text",
+                    text: raw,
+                }])
+            }),
         };
 
-        // 3. Build wrapper code that calls the user's evaluator function.
-        //    `reference_output` is only emitted when the datapoint carries
-        //    one, so the field stays `undefined` on the JS side otherwise.
-        let reference_output_field = match &reference_output_json {
-            Some(json) => format!("  reference_output: {json},\n"),
-            None => String::new(),
-        };
+        let params_json = serde_json::to_string(&EvaluatorParamsPayload {
+            input,
+            output,
+            reference_output,
+        })?;
+
+        // Pass evaluator data as a string endowment rather than inlining it
+        // into source so SES source transforms never scan datapoint contents
+        // and `harden()` does not deep-freeze the parsed parameter objects.
         let wrapper_code = format!(
             "{user_code}\n\n\
-             const __t0_params: EvaluatorParams = {{\n\
-                input: {input_json},\n\
-                output: {output_json},\n\
-             {reference_output_field}\
-             }};\n\
+             const __t0_params: EvaluatorParams = JSON.parse({EVALUATOR_PARAMS_JSON_GLOBAL});\n\
              const __t0_result = await tensorzero_evaluator(__t0_params);\n\
              FINAL(JSON.stringify(__t0_result));\n",
             user_code = config.typescript_code,
-            input_json = input_json,
-            output_json = output_json,
-            reference_output_field = reference_output_field,
         );
 
-        // 3. Spawn a fresh code-execution runtime and typecheck+run the wrapped TS.
+        let string_endowments =
+            BTreeMap::from([(EVALUATOR_PARAMS_JSON_GLOBAL.to_string(), params_json)]);
+
         let handle = executor
             .pool
             .spawn_code_runtime(
@@ -212,6 +224,7 @@ mod imp {
                 ExtraInferenceTags::default(),
                 executor.ts_checker.clone(),
                 None,
+                string_endowments,
             )
             .await
             .map_err(|e| anyhow::anyhow!("Failed to spawn TypeScript evaluator runtime: {e}"))?;
@@ -299,7 +312,63 @@ mod imp {
         use super::*;
         use googletest::prelude::*;
         use serde_json::json;
+        use tensorzero_core::client::Role;
+        use tensorzero_core::endpoints::datasets::ChatInferenceDatapoint;
+        use tensorzero_core::endpoints::inference::ChatInferenceResponse;
         use tensorzero_core::evaluations::TypescriptJudgeOptimize;
+        use tensorzero_core::inference::types::{InputMessage, InputMessageContent, Text, Usage};
+        use uuid::Uuid;
+
+        fn make_chat_fixtures(
+            input_text: &str,
+            output_text: &str,
+            reference_text: Option<&str>,
+        ) -> (Input, InferenceResponse, Datapoint) {
+            let input = Input {
+                system: None,
+                messages: vec![InputMessage {
+                    role: Role::User,
+                    content: vec![InputMessageContent::Text(Text {
+                        text: input_text.to_string(),
+                    })],
+                }],
+            };
+            let inference_response = InferenceResponse::Chat(ChatInferenceResponse {
+                inference_id: Uuid::now_v7(),
+                episode_id: Uuid::now_v7(),
+                variant_name: "test".to_string(),
+                content: vec![ContentBlockChatOutput::Text(Text {
+                    text: output_text.to_string(),
+                })],
+                usage: Usage::default(),
+                raw_usage: None,
+                original_response: None,
+                raw_response: None,
+                finish_reason: None,
+            });
+            let datapoint = Datapoint::Chat(ChatInferenceDatapoint {
+                dataset_name: "test_dataset".to_string(),
+                function_name: "test_function".to_string(),
+                id: Uuid::now_v7(),
+                episode_id: None,
+                input: input.clone(),
+                output: reference_text.map(|text| {
+                    vec![ContentBlockChatOutput::Text(Text {
+                        text: text.to_string(),
+                    })]
+                }),
+                tool_params: Default::default(),
+                tags: None,
+                auxiliary: String::new(),
+                is_deleted: false,
+                is_custom: false,
+                source_inference_id: None,
+                staled_at: None,
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+                name: None,
+            });
+            (input, inference_response, datapoint)
+        }
 
         fn make_boolean_config() -> TypescriptJudgeConfig {
             TypescriptJudgeConfig {
@@ -390,6 +459,110 @@ mod imp {
                 make_boolean_config().output_type,
             );
             assert_that!(result, err(displays_as(contains_substring("output_type"))));
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn test_ses_rejected_patterns_in_evaluator_data() {
+            let executor = TypescriptJudgeExecutor::with_defaults()
+                .await
+                .expect("should build executor");
+            let tricky_input = "before --> middle <!-- import(\"./x\") and eval(\"1+1\")";
+            let tricky_output = "--> <!-- import('./y') eval('2+2')";
+            let tricky_ref = "ref --> <!-- import(z) eval(w)";
+            let (input, response, datapoint) =
+                make_chat_fixtures(tricky_input, tricky_output, Some(tricky_ref));
+            let config = TypescriptJudgeConfig {
+                typescript_code: r#"
+                    function tensorzero_evaluator(params: EvaluatorParams): boolean {
+                        const msg = params.input.messages[0]?.content[0];
+                        const out = params.output[0];
+                        const refOut = params.reference_output?.[0];
+                        const closeHtml = "--" + ">";
+                        const openHtml = "<!" + "--";
+                        const dynImport = "imp" + 'ort("./x")';
+                        const directEval = "ev" + 'al("1+1")';
+                        const outputEval = "ev" + "al('2+2')";
+                        const refImport = "imp" + "ort(z)";
+                        return (
+                            msg?.type === "text" &&
+                            msg.text.includes(closeHtml) &&
+                            msg.text.includes(openHtml) &&
+                            msg.text.includes(dynImport) &&
+                            msg.text.includes(directEval) &&
+                            out?.type === "text" &&
+                            out.text.includes(closeHtml) &&
+                            out.text.includes(outputEval) &&
+                            refOut?.type === "text" &&
+                            refOut.text.includes(refImport)
+                        );
+                    }
+                "#
+                .to_string(),
+                output_type: TypescriptJudgeOutputType::Boolean,
+                optimize: TypescriptJudgeOptimize::Max,
+            };
+
+            let result =
+                run_typescript_judge_evaluator(&response, &input, &datapoint, &config, &executor)
+                    .await
+                    .expect("evaluator should succeed on data with SES-censored patterns");
+            expect_that!(result, some(eq(&json!(true))));
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn test_missing_reference_output_is_undefined() {
+            let executor = TypescriptJudgeExecutor::with_defaults()
+                .await
+                .expect("should build executor");
+            let (input, response, datapoint) = make_chat_fixtures("hello", "world", None);
+            let config = TypescriptJudgeConfig {
+                typescript_code: r#"
+                    function tensorzero_evaluator(params: EvaluatorParams): boolean {
+                        return (
+                            params.reference_output === undefined &&
+                            !("reference_output" in params)
+                        );
+                    }
+                "#
+                .to_string(),
+                output_type: TypescriptJudgeOutputType::Boolean,
+                optimize: TypescriptJudgeOptimize::Max,
+            };
+
+            let result =
+                run_typescript_judge_evaluator(&response, &input, &datapoint, &config, &executor)
+                    .await
+                    .expect("evaluator should succeed without reference_output");
+            expect_that!(result, some(eq(&json!(true))));
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn test_evaluator_params_are_mutable() {
+            let executor = TypescriptJudgeExecutor::with_defaults()
+                .await
+                .expect("should build executor");
+            let (input, response, datapoint) = make_chat_fixtures("hello", "world", Some("ref"));
+            let config = TypescriptJudgeConfig {
+                typescript_code: r#"
+                    function tensorzero_evaluator(params: EvaluatorParams): boolean {
+                        params.output.reverse();
+                        params.output.push({ type: "text", text: "extra" });
+                        return params.output.length === 2;
+                    }
+                "#
+                .to_string(),
+                output_type: TypescriptJudgeOutputType::Boolean,
+                optimize: TypescriptJudgeOptimize::Max,
+            };
+
+            let result =
+                run_typescript_judge_evaluator(&response, &input, &datapoint, &config, &executor)
+                    .await
+                    .expect("evaluator should be able to mutate parsed params");
+            expect_that!(result, some(eq(&json!(true))));
         }
     }
 }

@@ -30,7 +30,10 @@ use crate::cost::{
     CostConfig, ResponseMode, compute_cost, load_cost_config, load_unified_cost_config,
 };
 use crate::db::ConfigQueries;
-use crate::db::batch_inference::{BatchInferenceQueries, CompletedBatchInferenceRow};
+use crate::db::batch_inference::{
+    BatchInferenceQueries, CompletedBatchInferenceRow, OPEN_BATCH_MAX_AGE_DAYS,
+    STALE_COLLECTING_AGE_HOURS,
+};
 use crate::db::delegating_connection::DelegatingDatabaseConnection;
 use crate::db::inferences::InferenceQueries;
 use crate::db::model_inferences::ModelInferenceQueries;
@@ -585,6 +588,46 @@ pub async fn poll_batch_inference_by_id(
     .await
 }
 
+/// Polls every open batch (latest status `pending`, or `collecting` older than the stale
+/// threshold, created within the last [`OPEN_BATCH_MAX_AGE_DAYS`] days), skipping any ids in
+/// `skip_batch_ids`. Per-batch errors are logged so one failing batch never aborts the tick.
+pub async fn poll_open_batches(
+    app_state: &ResolvedAppStateData,
+    skip_batch_ids: &HashSet<Uuid>,
+) -> Result<(), Error> {
+    let database = DelegatingDatabaseConnection::new(
+        app_state.clickhouse_connection_info.clone(),
+        app_state.postgres_connection_info.clone(),
+        app_state.primary_datastore,
+    );
+    let batch_ids = database
+        .list_open_batch_ids(OPEN_BATCH_MAX_AGE_DAYS, STALE_COLLECTING_AGE_HOURS)
+        .await?;
+    poll_batch_ids_continuing_on_error(batch_ids, skip_batch_ids, |batch_id| {
+        poll_batch_inference_by_id(app_state, batch_id)
+    })
+    .await;
+    Ok(())
+}
+
+async fn poll_batch_ids_continuing_on_error<F, Fut>(
+    batch_ids: Vec<Uuid>,
+    skip_batch_ids: &HashSet<Uuid>,
+    mut poll: F,
+) where
+    F: FnMut(Uuid) -> Fut,
+    Fut: Future<Output = Result<PollInferenceResponse, Error>>,
+{
+    for batch_id in batch_ids {
+        if skip_batch_ids.contains(&batch_id) {
+            continue;
+        }
+        if let Err(e) = poll(batch_id).await {
+            tracing::error!(%batch_id, "Failed to poll open batch inference: {e}");
+        }
+    }
+}
+
 /// Polls a batch while holding this gateway's claim on it. A poll that finds the batch claimed
 /// returns `Pending` without reading it.
 async fn poll_batch_request(
@@ -657,7 +700,7 @@ impl Drop for BatchPollClaim<'_> {
 /// How long a `collecting` row belongs to a collect that may still be running. A poll that finds
 /// an older `collecting` row collects the batch again.
 fn stale_collecting_age() -> TimeDelta {
-    TimeDelta::hours(1)
+    TimeDelta::hours(i64::from(STALE_COLLECTING_AGE_HOURS))
 }
 
 /// The provider calls and database writes that move a batch from `pending` through
@@ -2082,6 +2125,40 @@ mod tests {
             expect_that!(
                 BatchPollClaim::try_claim(&claims, batch_id).map(|c| c.batch_id),
                 some(eq(batch_id))
+            );
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn test_poll_open_batches_continues_after_error_and_skips_excluded() {
+            let first = Uuid::now_v7();
+            let skipped = Uuid::now_v7();
+            let second = Uuid::now_v7();
+            let third = Uuid::now_v7();
+            let skip_batch_ids = HashSet::from([skipped]);
+            let polled = Arc::new(Mutex::new(Vec::new()));
+
+            poll_batch_ids_continuing_on_error(
+                vec![first, skipped, second, third],
+                &skip_batch_ids,
+                |batch_id| {
+                    let polled = polled.clone();
+                    async move {
+                        polled.lock().expect("mutex not poisoned").push(batch_id);
+                        if batch_id == second {
+                            return Err(Error::new(ErrorDetails::InternalError {
+                                message: "simulated provider failure".to_string(),
+                            }));
+                        }
+                        Ok(PollInferenceResponse::Pending)
+                    }
+                },
+            )
+            .await;
+
+            expect_that!(
+                polled.lock().expect("mutex not poisoned").as_slice(),
+                eq(&[first, second, third][..])
             );
         }
     }

@@ -25,6 +25,10 @@ export default [
         "clickhouse_query_preview",
         "routes/api/datasets/clickhouse_query_preview.route.ts",
       ),
+      route(
+        ":dataset_name/inferences",
+        "routes/api/datasets/$dataset_name/inferences.route.ts",
+      ),
     ]),
 
     route(

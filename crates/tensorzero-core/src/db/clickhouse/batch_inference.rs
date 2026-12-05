@@ -416,6 +416,22 @@ impl BatchInferenceQueries for ClickHouseConnectionInfo {
         .map(Some)
     }
 
+    async fn list_open_batch_ids(
+        &self,
+        max_age_days: u32,
+        stale_collecting_hours: u32,
+    ) -> Result<Vec<Uuid>, Error> {
+        let (sql, query_params) =
+            generate_list_open_batch_ids_sql(max_age_days, stale_collecting_hours);
+        let query_params_refs: HashMap<&str, &str> = query_params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let response = self.run_query_synchronous(sql, &query_params_refs).await?;
+        let rows: Vec<OpenBatchIdRow> = parse_json_rows(&response.response)?;
+        Ok(rows.into_iter().map(|row| row.batch_id).collect())
+    }
+
     // ===== Write methods =====
 
     async fn write_batch_request(&self, row: &BatchRequestRow<'_>) -> Result<(), Error> {
@@ -461,6 +477,40 @@ struct BatchEvaluationRunIdRow {
 struct LatestBatchRawResponseRow {
     batch_id: Uuid,
     latest_raw_response: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenBatchIdRow {
+    batch_id: Uuid,
+}
+
+fn generate_list_open_batch_ids_sql(
+    max_age_days: u32,
+    stale_collecting_hours: u32,
+) -> (String, HashMap<String, String>) {
+    let mut query_params = HashMap::new();
+    query_params.insert("max_age_days".to_string(), max_age_days.to_string());
+    query_params.insert(
+        "stale_collecting_hours".to_string(),
+        stale_collecting_hours.to_string(),
+    );
+    let query = r"
+        SELECT batch_id
+        FROM BatchRequest
+        GROUP BY batch_id
+        HAVING min(UUIDv7ToDateTime(id, 'UTC')) >= now() - INTERVAL {max_age_days:UInt32} DAY
+        AND (
+            argMax(status, toUInt128(id)) = 'pending'
+            OR (
+                argMax(status, toUInt128(id)) = 'collecting'
+                AND max(UUIDv7ToDateTime(id, 'UTC')) <= now() - INTERVAL {stale_collecting_hours:UInt32} HOUR
+            )
+        )
+        ORDER BY toUInt128(batch_id) ASC
+        FORMAT JSONEachRow
+    "
+    .to_string();
+    (query, query_params)
 }
 
 /// Formats ids as a ClickHouse `Array(UUID)` parameter value.
@@ -1154,7 +1204,7 @@ mod list_batch_requests_sql_tests {
     use googletest::prelude::*;
     use uuid::Uuid;
 
-    use super::generate_list_batch_requests_sql;
+    use super::{generate_list_batch_requests_sql, generate_list_open_batch_ids_sql};
     use crate::db::batch_inference::{BatchInferenceStatusFilter, ListBatchRequestsParams};
     use crate::db::clickhouse::query_builder::test_util::{
         assert_query_contains, assert_query_does_not_contain,
@@ -1281,5 +1331,27 @@ mod list_batch_requests_sql_tests {
         );
         assert_query_contains(&sql, "ORDER BY toUInt128(batch_id) ASC");
         expect_that!(params.get("cursor_id"), some(eq(&cursor.to_string())));
+    }
+
+    #[gtest]
+    fn list_open_batch_ids_applies_age_and_stale_collecting_cutoffs() {
+        let (sql, params) = generate_list_open_batch_ids_sql(3, 1);
+        assert_query_contains(
+            &sql,
+            "SELECT batch_id
+            FROM BatchRequest
+            GROUP BY batch_id
+            HAVING min(UUIDv7ToDateTime(id, 'UTC')) >= now() - INTERVAL {max_age_days:UInt32} DAY
+            AND (
+                argMax(status, toUInt128(id)) = 'pending'
+                OR (
+                    argMax(status, toUInt128(id)) = 'collecting'
+                    AND max(UUIDv7ToDateTime(id, 'UTC')) <= now() - INTERVAL {stale_collecting_hours:UInt32} HOUR
+                )
+            )
+            ORDER BY toUInt128(batch_id) ASC",
+        );
+        expect_that!(params.get("max_age_days"), some(eq("3")));
+        expect_that!(params.get("stale_collecting_hours"), some(eq("1")));
     }
 }

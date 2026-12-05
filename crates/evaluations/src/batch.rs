@@ -5,7 +5,7 @@
 //! has completed and its inferences are readable from the database, it runs each evaluator that
 //! has no feedback yet on each inference, sends its feedback like a live evaluation does, and
 //! records the run as completed, or as failed if any datapoint could not be scored.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
@@ -102,12 +102,14 @@ fn database_connection(app_state: &ResolvedAppStateData) -> DelegatingDatabaseCo
     )
 }
 
-fn database(app_state: &ResolvedAppStateData) -> Arc<dyn DelegatingDatabaseQueries + Send + Sync> {
+pub(crate) fn database(
+    app_state: &ResolvedAppStateData,
+) -> Arc<dyn DelegatingDatabaseQueries + Send + Sync> {
     Arc::new(database_connection(app_state))
 }
 
 /// The input of a datapoint as an inference takes it.
-async fn datapoint_input(
+pub(crate) async fn datapoint_input(
     datapoint: &Datapoint,
     executor: Arc<dyn EvaluationsInferenceExecutor>,
 ) -> Result<Input> {
@@ -152,7 +154,7 @@ fn datapoint_tags(
 }
 
 /// The per-inference tool params of a batch, in the columnar shape `start_batch_inference` takes.
-fn batch_tool_params(tool_params: Vec<DynamicToolParams>) -> BatchDynamicToolParams {
+pub(crate) fn batch_tool_params(tool_params: Vec<DynamicToolParams>) -> BatchDynamicToolParams {
     let mut allowed_tools = Vec::with_capacity(tool_params.len());
     let mut additional_tools = Vec::with_capacity(tool_params.len());
     let mut tool_choice = Vec::with_capacity(tool_params.len());
@@ -552,16 +554,21 @@ async fn finish_run(
     Ok(status)
 }
 
-/// Scores every pending batch evaluation run whose batch has completed. A failure on one run
-/// leaves that run pending, to be tried again on the next call, with the error as its message so
-/// the run shows it; the next attempt that leaves the run pending without an error clears it.
-pub async fn score_pending_batch_evaluations(app_state: ResolvedAppStateData) -> Result<()> {
+/// Scores every pending batch evaluation run whose batch has completed and returns the batch ids
+/// polled in this call so callers can skip polling them again in the same tick. A failure on one
+/// run leaves that run pending, to be tried again on the next call, with the error as its message
+/// so the run shows it; the next attempt that leaves the run pending without an error clears it.
+pub async fn score_pending_batch_evaluations(
+    app_state: ResolvedAppStateData,
+) -> Result<HashSet<Uuid>> {
     let runs = app_state
         .clickhouse_connection_info
         .list_pending_batch_evaluation_runs()
         .await?;
+    let mut polled_batch_ids = HashSet::with_capacity(runs.len());
     for run in runs {
         let evaluation_run_id = run.evaluation_run_id;
+        polled_batch_ids.insert(run.batch_id);
         let message = match score_batch_evaluation(app_state.clone(), run.clone()).await {
             Ok(BatchEvaluationRunStatus::Pending) if !run.message.is_empty() => String::new(),
             Ok(_) => continue,
@@ -578,5 +585,5 @@ pub async fn score_pending_batch_evaluations(app_state: ResolvedAppStateData) ->
             error!(%evaluation_run_id, "Failed to update the run's message: {e}");
         }
     }
-    Ok(())
+    Ok(polled_batch_ids)
 }

@@ -25,6 +25,8 @@ use tokio::runtime::Handle;
 use tracing::Span;
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -329,11 +331,15 @@ pub enum RuntimeMode {
         /// Recursion and execution metadata needed by `llm_query`.
         rlm_state: RlmRuntimeState,
     },
-    /// Direct code execution mode: `console`, `FINAL`, `join_tool`, and
-    /// `toolClient`. `FINAL` is exposed so callers can propagate a single
-    /// final value back via [`ExecuteBlockResult::result`], mirroring the
-    /// RLM escape mechanism.
-    CodeExecution,
+    /// Direct code execution mode: `console`, `FINAL`, `join_tool`,
+    /// `toolClient`, plus any caller-provided read-only string globals. `FINAL`
+    /// is exposed so callers can propagate a single final value back via
+    /// [`ExecuteBlockResult::result`], mirroring the RLM escape mechanism.
+    CodeExecution {
+        /// Read-only string globals endowed onto the compartment directly from
+        /// the outer isolate so their contents never enter `Compartment.evaluate()`.
+        string_endowments: BTreeMap<String, String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -359,7 +365,7 @@ impl RuntimeMode {
                 RuntimeEndowment::JoinTool,
                 RuntimeEndowment::ToolClient,
             ],
-            Self::CodeExecution => &[
+            Self::CodeExecution { .. } => &[
                 RuntimeEndowment::Final,
                 RuntimeEndowment::Console,
                 RuntimeEndowment::JoinTool,
@@ -371,21 +377,28 @@ impl RuntimeMode {
     fn context(&self) -> Option<&str> {
         match self {
             Self::Rlm { input, .. } => Some(input.context_for_runtime()),
-            Self::CodeExecution => None,
+            Self::CodeExecution { .. } => None,
         }
     }
 
     fn tool_output(&self) -> Option<&serde_json::Value> {
         match self {
             Self::Rlm { input, .. } => input.tool_output(),
-            Self::CodeExecution => None,
+            Self::CodeExecution { .. } => None,
         }
     }
 
     fn rlm_state(&self) -> Option<&RlmRuntimeState> {
         match self {
             Self::Rlm { rlm_state, .. } => Some(rlm_state),
-            Self::CodeExecution => None,
+            Self::CodeExecution { .. } => None,
+        }
+    }
+
+    fn string_endowments(&self) -> Option<&BTreeMap<String, String>> {
+        match self {
+            Self::Rlm { .. } => None,
+            Self::CodeExecution { string_endowments } => Some(string_endowments),
         }
     }
 }
@@ -762,18 +775,20 @@ impl RlmPool {
     /// Spawn a direct code-execution runtime without entering the RLM loop.
     ///
     /// The resulting handle preserves REPL state across `execute_typescript_block` calls and
-    /// exposes only the globals allowed in [`RuntimeMode::CodeExecution`].
+    /// exposes only the globals allowed in [`RuntimeMode::CodeExecution`] plus any
+    /// `string_endowments` passed in.
     pub async fn spawn_code_runtime(
         &self,
         t0_client: Arc<dyn TensorZeroClient>,
         extra_inference_tags: ExtraInferenceTags,
         ts_checker: Arc<TsCheckerPool>,
         exposed_tools: Option<ExposedTools>,
+        string_endowments: BTreeMap<String, String>,
     ) -> Result<JsRuntimeHandle, TsError> {
         self.spawn_runtime(RuntimeParams {
             t0_client,
             extra_inference_tags,
-            mode: RuntimeMode::CodeExecution,
+            mode: RuntimeMode::CodeExecution { string_endowments },
             ts_checker,
             exposed_tools,
             oom_snapshot_config: self.oom_snapshot_config.clone(),
@@ -1072,11 +1087,51 @@ fn create_rlm_runtime(
         }
     }
 
+    let mut escaped_string_endowment_keys = Vec::new();
+    if let Some(string_endowments) = mode.string_endowments()
+        && !string_endowments.is_empty()
+    {
+        let mut injection_script =
+            String::from("globalThis.__t0_string_endowments = Object.create(null);\n");
+        for (key, value) in string_endowments {
+            if key.is_empty()
+                || matches!(
+                    key.as_str(),
+                    "FINAL" | "console" | "join_tool" | "toolClient"
+                )
+            {
+                return Err(TsError::InvalidConfig {
+                    message: format!("Invalid string endowment name `{key}`"),
+                });
+            }
+            let escaped_key = serde_json::to_string(key).map_err(|e| TsError::JsRuntime {
+                message: format!("Failed to serialize endowment key for JS injection: {e}"),
+            })?;
+            let escaped_value = serde_json::to_string(value).map_err(|e| TsError::JsRuntime {
+                message: format!("Failed to serialize endowment value for JS injection: {e}"),
+            })?;
+            let _ = writeln!(
+                injection_script,
+                "globalThis.__t0_string_endowments[{escaped_key}] = {escaped_value};"
+            );
+            escaped_string_endowment_keys.push(escaped_key);
+        }
+        runtime
+            .execute_script("<code_endowment_injection>", injection_script)
+            .map_err(|e| TsError::JsRuntime {
+                message: format!("Failed to inject string endowments: {e}"),
+            })?;
+    }
+
     // Create a SES Compartment with curated endowments. User code runs
     // inside this compartment and cannot see Deno, __t0_* helpers, or any
     // host objects — only what we explicitly pass in.
-    let compartment_js =
-        build_compartment_setup_script(mode, &tool_client_methods, mode.tool_output().is_some());
+    let compartment_js = build_compartment_setup_script(
+        mode,
+        &tool_client_methods,
+        mode.tool_output().is_some(),
+        &escaped_string_endowment_keys,
+    );
     runtime
         .execute_script("<rlm_compartment_setup>", compartment_js)
         .map_err(|e| TsError::JsRuntime {
@@ -1090,11 +1145,18 @@ fn build_compartment_setup_script(
     mode: &RuntimeMode,
     tool_client_methods: &str,
     has_tool_output: bool,
+    escaped_string_endowment_keys: &[String],
 ) -> String {
     let mut endowment_entries = Vec::new();
 
     if has_tool_output {
         endowment_entries.push("toolOutput: globalThis.__t0_toolOutput".to_string());
+    }
+
+    for escaped_key in escaped_string_endowment_keys {
+        endowment_entries.push(format!(
+            "{escaped_key}: globalThis.__t0_string_endowments[{escaped_key}]"
+        ));
     }
 
     for endowment in mode.endowments() {
@@ -1355,7 +1417,9 @@ mod tests {
 
     async fn test_code_execution_runtime(client: Arc<dyn TensorZeroClient>) -> JsRuntime {
         create_rlm_runtime(
-            &RuntimeMode::CodeExecution,
+            &RuntimeMode::CodeExecution {
+                string_endowments: BTreeMap::new(),
+            },
             client,
             test_extra_inference_tags(),
             RlmPermit::for_test(),
@@ -1519,6 +1583,7 @@ mod tests {
                 test_extra_inference_tags(),
                 test_ts_checker().await,
                 None,
+                BTreeMap::new(),
             )
             .await
             .expect("spawn_code_runtime should succeed");
@@ -1534,6 +1599,51 @@ mod tests {
             result.console_logs,
             vec!["undefined function undefined object function object"]
         );
+        handle.shutdown().await.expect("shutdown should succeed");
+    }
+
+    #[tokio::test]
+    async fn test_code_execution_string_endowments_bypass_ses_source_checks() {
+        let pool = RlmPool::new(1).expect("failed to create pool");
+        let payload = serde_json::json!({
+            "html_close": "a --> b",
+            "html_open": "a <!-- b",
+            "dynamic_import": "import(\"./evil.js\")",
+            "direct_eval": "eval(\"1 + 1\")",
+            "line_seps": "x\u{2028}y\u{2029}z",
+        })
+        .to_string();
+        let handle = pool
+            .spawn_code_runtime(
+                Arc::new(MockTensorZeroClient::new()),
+                test_extra_inference_tags(),
+                test_ts_checker().await,
+                None,
+                BTreeMap::from([("__t0_params_json".to_string(), payload)]),
+            )
+            .await
+            .expect("spawn_code_runtime should succeed");
+        let result = handle
+            .execute_js_block(
+                "<code_execution_endowment>".to_string(),
+                "const parsed = JSON.parse(__t0_params_json); parsed.extra = 1; FINAL(JSON.stringify(parsed));",
+                TEST_TIMEOUT,
+            )
+            .await
+            .expect("execute_js_block should succeed");
+        let final_answer = result
+            .result
+            .expect("execution should succeed")
+            .expect("no control flow")
+            .expect("FINAL should be called");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&final_answer).expect("valid JSON output");
+        assert_eq!(parsed["html_close"], "a --> b");
+        assert_eq!(parsed["html_open"], "a <!-- b");
+        assert_eq!(parsed["dynamic_import"], "import(\"./evil.js\")");
+        assert_eq!(parsed["direct_eval"], "eval(\"1 + 1\")");
+        assert_eq!(parsed["line_seps"], "x\u{2028}y\u{2029}z");
+        assert_eq!(parsed["extra"], 1);
         handle.shutdown().await.expect("shutdown should succeed");
     }
 

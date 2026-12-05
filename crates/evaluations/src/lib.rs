@@ -58,6 +58,7 @@ use uuid::Uuid;
 
 pub mod batch;
 pub mod cli;
+pub mod dataset_inferences;
 pub mod evaluators;
 pub mod helpers;
 pub mod sse_events;
@@ -958,32 +959,32 @@ pub fn format_cutoff_failures(failures: &[(String, f32, f32)]) -> String {
         .join("\n")
 }
 
-struct InferDatapointParams<'a> {
-    clients: &'a Clients,
-    function_name: &'a str,
-    variant: &'a EvaluationVariant,
-    evaluation_run_id: Uuid,
-    dataset_name: &'a str,
-    datapoint: &'a Datapoint,
-    input: &'a Input,
-    evaluation_name: Option<&'a str>,
-    function_config: &'a EvaluationFunctionConfig,
-    inference_cache: CacheEnabledMode,
-    external_tags: &'a HashMap<String, String>,
+pub(crate) struct InferDatapointParams<'a> {
+    pub inference_executor: &'a dyn EvaluationsInferenceExecutor,
+    pub function_name: &'a str,
+    pub variant: &'a EvaluationVariant,
+    pub evaluation_run_id: Option<Uuid>,
+    pub dataset_name: &'a str,
+    pub datapoint: &'a Datapoint,
+    pub input: &'a Input,
+    pub evaluation_name: Option<&'a str>,
+    pub function_config: Option<&'a EvaluationFunctionConfig>,
+    pub inference_cache: CacheEnabledMode,
+    pub external_tags: &'a HashMap<String, String>,
 }
 
 #[instrument(skip_all, fields(datapoint_id = %params.datapoint.id(), function_name = %params.function_name))]
-async fn infer_datapoint(params: InferDatapointParams<'_>) -> Result<InferenceResponse> {
+pub(crate) async fn infer_datapoint(params: InferDatapointParams<'_>) -> Result<InferenceResponse> {
     let InferDatapointParams {
-        clients,
+        inference_executor,
         function_name,
         variant,
         evaluation_run_id,
         dataset_name,
         datapoint,
+        input,
         evaluation_name,
         function_config,
-        input,
         inference_cache,
         external_tags,
     } = params;
@@ -1011,13 +1012,12 @@ async fn infer_datapoint(params: InferDatapointParams<'_>) -> Result<InferenceRe
         }
     };
     debug!("Processing output schema");
-    let output_schema = datapoint_output_schema(datapoint, function_config)?;
-    // Create internal tags for this evaluation inference
+    let output_schema = match function_config {
+        Some(function_config) => datapoint_output_schema(datapoint, function_config)?,
+        None => None,
+    };
+    // Create internal tags for this inference
     let mut internal_tags = HashMap::from([
-        (
-            "tensorzero::evaluation_run_id".to_string(),
-            evaluation_run_id.to_string(),
-        ),
         (
             "tensorzero::datapoint_id".to_string(),
             datapoint.id().to_string(),
@@ -1027,6 +1027,12 @@ async fn infer_datapoint(params: InferDatapointParams<'_>) -> Result<InferenceRe
             dataset_name.to_string(),
         ),
     ]);
+    if let Some(evaluation_run_id) = evaluation_run_id {
+        internal_tags.insert(
+            "tensorzero::evaluation_run_id".to_string(),
+            evaluation_run_id.to_string(),
+        );
+    }
     // TODO(#6676): now that we have human-readable evaluation names, stop writing it
     // (it will get out of sync).
     if let Some(eval_name) = evaluation_name {
@@ -1068,7 +1074,7 @@ async fn infer_datapoint(params: InferDatapointParams<'_>) -> Result<InferenceRe
         api_key: None,
     };
     debug!("Making inference request");
-    let inference_result = clients.inference_executor.inference(params).await?;
+    let inference_result = inference_executor.inference(params).await?;
     match inference_result {
         InferenceOutput::NonStreaming(inference_response) => {
             debug!(inference_id = %inference_response.inference_id(), "Inference completed successfully");
@@ -1231,15 +1237,15 @@ pub async fn process_batch(
                 let inference_start = std::time::Instant::now();
                 let inference_response = Arc::new(
                     infer_datapoint(InferDatapointParams {
-                        clients: &clients,
+                        inference_executor: clients.inference_executor.as_ref(),
                         function_name: &function_name,
                         variant: &variant,
-                        evaluation_run_id,
+                        evaluation_run_id: Some(evaluation_run_id),
                         dataset_name: &dataset_name,
                         datapoint: &datapoint,
-                        evaluation_name: evaluation_name.as_deref().map(String::as_str),
-                        function_config: &function_config,
                         input: &input,
+                        evaluation_name: evaluation_name.as_deref().map(String::as_str),
+                        function_config: Some(&function_config),
                         inference_cache,
                         external_tags: &external_tags,
                     })

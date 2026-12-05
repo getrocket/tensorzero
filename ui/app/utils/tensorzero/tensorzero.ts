@@ -85,8 +85,10 @@ import type {
   MetricsWithFeedbackResponse,
   PreviewClickhouseQueryRequest,
   PreviewClickhouseQueryResponse,
+  RunDatasetInferencesRequest,
   RunEvaluationRequest,
   StartBatchEvaluationOutput,
+  StartDatasetBatchInferenceOutput,
   SearchEvaluationRunsResponse,
   SearchWorkflowEvaluationRunsResponse,
   StatusResponse,
@@ -2111,6 +2113,63 @@ export class TensorZeroClient extends BaseTensorZeroClient {
       this.handleHttpError({ message, response });
     }
     return (await response.json()) as GetBatchInferenceResponse;
+  }
+
+  /**
+   * Starts a provider batch inference over a dataset's datapoints for a chosen
+   * function and variant without creating evaluation run records.
+   */
+  async startDatasetBatchInference(
+    datasetName: string,
+    request: Omit<RunDatasetInferencesRequest, "mode">,
+  ): Promise<StartDatasetBatchInferenceOutput> {
+    const response = await this.fetch(
+      `/v1/datasets/${encodeURIComponent(datasetName)}/inferences`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...request,
+          mode: "batch",
+        } satisfies RunDatasetInferencesRequest),
+      },
+    );
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return (await response.json()) as StartDatasetBatchInferenceOutput;
+  }
+
+  /**
+   * Starts live dataset inferences over SSE and returns the raw gateway
+   * streaming `Response` so API routes can proxy events incrementally.
+   */
+  async runDatasetLiveInferencesStream(
+    datasetName: string,
+    request: Omit<RunDatasetInferencesRequest, "mode">,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const response = await this.fetch(
+      `/v1/datasets/${encodeURIComponent(datasetName)}/inferences`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
+        body: JSON.stringify({
+          ...request,
+          mode: "live",
+        } satisfies RunDatasetInferencesRequest),
+        signal,
+      },
+    );
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return response;
   }
 
   /**

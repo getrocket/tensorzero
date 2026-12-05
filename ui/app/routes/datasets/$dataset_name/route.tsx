@@ -9,15 +9,20 @@ import {
   Breadcrumbs,
 } from "~/components/layout/PageLayout";
 import { useToast } from "~/hooks/use-toast";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useFetcher } from "react-router";
+import { Play } from "lucide-react";
 import { ActionBar } from "~/components/layout/ActionBar";
 import { AskAutopilotButton } from "~/components/autopilot/AskAutopilotButton";
 import { DeleteButton } from "~/components/utils/DeleteButton";
+import { Button } from "~/components/ui/button";
 import { getTensorZeroClient } from "~/utils/tensorzero.server";
 import { getConfig, getFunctionConfig } from "~/utils/config/index.server";
+import { isTensorZeroServerError } from "~/utils/tensorzero";
+import { toBatchInferenceUrl } from "~/utils/urls";
 import { useReadOnly } from "~/context/read-only";
 import type { DatapointFilter } from "~/types/tensorzero";
+import RunDatasetInferencesModal from "./RunDatasetInferencesModal";
 
 export async function loader({ request, params }: Route.LoaderArgs) {
   const { dataset_name } = params;
@@ -134,6 +139,102 @@ export async function action({ request, params }: Route.ActionArgs) {
     return { success: true };
   }
 
+  if (action === "run_batch_inference") {
+    if (!dataset_name) {
+      return data({ error: "Dataset name is required" }, { status: 400 });
+    }
+    const functionName = formData.get("function_name");
+    const variantName = formData.get("variant_name");
+    const maxDatapointsRaw = formData.get("max_datapoints");
+    const tagsRaw = formData.get("tags");
+
+    if (
+      typeof functionName !== "string" ||
+      functionName.length === 0 ||
+      typeof variantName !== "string" ||
+      variantName.length === 0
+    ) {
+      return data(
+        { error: "Function name and variant name are required" },
+        { status: 400 },
+      );
+    }
+
+    let maxDatapoints: number | undefined;
+    if (typeof maxDatapointsRaw === "string" && maxDatapointsRaw.length > 0) {
+      const parsed = Number.parseInt(maxDatapointsRaw, 10);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        return data(
+          { error: "max_datapoints must be a positive integer" },
+          { status: 400 },
+        );
+      }
+      maxDatapoints = parsed;
+    }
+
+    let tags: Record<string, string> | undefined;
+    if (typeof tagsRaw === "string" && tagsRaw.length > 0) {
+      try {
+        const parsed: unknown = JSON.parse(tagsRaw);
+        if (
+          parsed === null ||
+          typeof parsed !== "object" ||
+          Array.isArray(parsed)
+        ) {
+          return data({ error: "Invalid tags format" }, { status: 400 });
+        }
+        const tagMap: Record<string, string> = {};
+        for (const [key, value] of Object.entries(
+          parsed as Record<string, unknown>,
+        )) {
+          if (typeof value !== "string") {
+            return data(
+              { error: "Tag values must be strings" },
+              { status: 400 },
+            );
+          }
+          if (key.trim() === "") {
+            return data({ error: "Tag key cannot be empty" }, { status: 400 });
+          }
+          if (key.startsWith("tensorzero::")) {
+            return data(
+              { error: `Tag name cannot start with \`tensorzero::\`: ${key}` },
+              { status: 400 },
+            );
+          }
+          tagMap[key] = value;
+        }
+        if (Object.keys(tagMap).length > 0) {
+          tags = tagMap;
+        }
+      } catch {
+        return data({ error: "Invalid tags JSON" }, { status: 400 });
+      }
+    }
+
+    try {
+      const output = await getTensorZeroClient().startDatasetBatchInference(
+        dataset_name,
+        {
+          function_name: functionName,
+          variant_name: variantName,
+          max_datapoints: maxDatapoints,
+          tags,
+        },
+      );
+      return redirect(toBatchInferenceUrl(output.batch_id));
+    } catch (error) {
+      if (isTensorZeroServerError(error)) {
+        return data({ error: error.message }, { status: error.status });
+      }
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Failed to start batch inference";
+      return data({ error: message }, { status: 500 });
+    }
+  }
+
   return null;
 }
 
@@ -154,6 +255,7 @@ export default function DatasetDetailPage({
   const { toast } = useToast();
   const isReadOnly = useReadOnly();
   const fetcher = useFetcher();
+  const [runInferencesModalOpen, setRunInferencesModalOpen] = useState(false);
 
   // Use useEffect to show toast only after component mounts
   useEffect(() => {
@@ -184,6 +286,15 @@ export default function DatasetDetailPage({
         count={countPromise}
       >
         <ActionBar>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setRunInferencesModalOpen(true)}
+            disabled={isReadOnly}
+          >
+            <Play className="h-3.5 w-3.5" />
+            Run Inferences
+          </Button>
           <DeleteButton
             onClick={handleDelete}
             isLoading={fetcher.state === "submitting"}
@@ -192,6 +303,13 @@ export default function DatasetDetailPage({
           <AskAutopilotButton message={`Dataset: ${dataset_name}\n\n`} />
         </ActionBar>
       </PageHeader>
+
+      <RunDatasetInferencesModal
+        isOpen={runInferencesModalOpen}
+        onClose={() => setRunInferencesModalOpen(false)}
+        datasetName={dataset_name}
+        initialFunctionName={function_name}
+      />
 
       <SectionLayout>
         <DatasetRowSearchBar dataset_name={dataset_name} />
