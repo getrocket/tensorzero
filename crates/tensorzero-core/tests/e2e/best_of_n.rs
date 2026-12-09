@@ -369,7 +369,7 @@ async fn test_best_of_n_dummy_candidates_real_judge() {
                 ],
                 "generationConfig": {
                   "responseMimeType": "application/json",
-                  "responseSchema": {
+                  "responseJsonSchema": {
                     "type": "object",
                     "properties": {
                       "thinking": {
@@ -379,7 +379,8 @@ async fn test_best_of_n_dummy_candidates_real_judge() {
                         "type": "integer"
                       }
                     },
-                    "required": ["thinking", "answer_choice"]
+                    "required": ["thinking", "answer_choice"],
+                    "additionalProperties": false
                   }
                 },
                 "systemInstruction": {
@@ -758,13 +759,14 @@ async fn test_best_of_n_json_real_judge() {
               ],
               "generationConfig": {
                 "responseMimeType": "application/json",
-                "responseSchema": {
+                "responseJsonSchema": {
                     "type": "object",
                     "properties": {
                         "thinking": { "type": "string" },
                         "answer_choice": { "type": "integer" }
                     },
-                    "required": ["thinking", "answer_choice"]
+                    "required": ["thinking", "answer_choice"],
+                    "additionalProperties": false
                   }
               },
               "systemInstruction": {
@@ -1180,7 +1182,7 @@ async fn test_best_of_n_judge_extra_body() {
                 "generationConfig": {
                     "temperature": 0.123,
                     "responseMimeType": "application/json",
-                    "responseSchema": {
+                    "responseJsonSchema": {
                         "type": "object",
                         "properties": {
                           "thinking": {
@@ -1190,7 +1192,8 @@ async fn test_best_of_n_judge_extra_body() {
                             "type": "integer"
                           }
                         },
-                        "required": ["thinking", "answer_choice"]
+                        "required": ["thinking", "answer_choice"],
+                        "additionalProperties": false
                       }
                 },
                 "systemInstruction": {
