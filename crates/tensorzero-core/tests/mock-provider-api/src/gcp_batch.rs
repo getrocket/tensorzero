@@ -297,7 +297,7 @@ fn detect_and_generate_gcp_response(request: &serde_json::Value) -> Vec<serde_js
         && let Some(mime_type) = gen_config.get("responseMimeType").and_then(|v| v.as_str())
         && mime_type == "application/json"
     {
-        let schema = gen_config.get("responseSchema");
+        let schema = gen_config.get("responseJsonSchema");
         let json_obj = generate_json_object_from_schema(schema);
         return generate_json_parts(&json_obj);
     }

@@ -1993,7 +1993,7 @@ pub(super) struct GCPVertexGeminiGenerationConfig<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     response_mime_type: Option<GCPVertexGeminiResponseMimeType>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    response_schema: Option<Value>,
+    response_json_schema: Option<Value>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -2042,7 +2042,7 @@ fn apply_inference_params(
                 frequency_penalty: None,
                 seed: None,
                 response_mime_type: None,
-                response_schema: None,
+                response_json_schema: None,
             });
         }
     }
@@ -2090,16 +2090,11 @@ impl<'a> GCPVertexGeminiRequest<'a> {
         .filter(|m| !m.parts.is_empty())
         .collect();
         let (tools, tool_config) = prepare_tools(request, model_name)?;
-        let (response_mime_type, response_schema) = match request.json_mode {
-            ModelInferenceRequestJsonMode::On | ModelInferenceRequestJsonMode::Strict => {
-                match request.output_schema {
-                    Some(output_schema) => (
-                        Some(GCPVertexGeminiResponseMimeType::ApplicationJson),
-                        Some(process_jsonschema_for_gcp_vertex_gemini(output_schema)),
-                    ),
-                    None => (Some(GCPVertexGeminiResponseMimeType::ApplicationJson), None),
-                }
-            }
+        let (response_mime_type, response_json_schema) = match request.json_mode {
+            ModelInferenceRequestJsonMode::On | ModelInferenceRequestJsonMode::Strict => (
+                Some(GCPVertexGeminiResponseMimeType::ApplicationJson),
+                request.output_schema.cloned(),
+            ),
             ModelInferenceRequestJsonMode::Off => (None, None),
         };
         let generation_config = Some(GCPVertexGeminiGenerationConfig {
@@ -2112,7 +2107,7 @@ impl<'a> GCPVertexGeminiRequest<'a> {
             presence_penalty: request.presence_penalty,
             frequency_penalty: request.frequency_penalty,
             response_mime_type,
-            response_schema,
+            response_json_schema,
         });
         // We attach our custom tag so that we can identify the original inference when
         // retrieving batch results.
@@ -3291,6 +3286,7 @@ mod tests {
     };
     use crate::tool::ToolResult;
     use googletest::prelude::*;
+    use googletest_matchers::matches_json_literal;
     use serde_json::json;
     use std::borrow::Cow;
 
@@ -3730,7 +3726,11 @@ mod tests {
             Some(GCPVertexGeminiResponseMimeType::ApplicationJson)
         );
         assert_eq!(
-            request.generation_config.as_ref().unwrap().response_schema,
+            request
+                .generation_config
+                .as_ref()
+                .unwrap()
+                .response_json_schema,
             Some(output_schema.clone())
         );
 
@@ -3815,7 +3815,11 @@ mod tests {
             Some(GCPVertexGeminiResponseMimeType::ApplicationJson)
         );
         assert_eq!(
-            request.generation_config.as_ref().unwrap().response_schema,
+            request
+                .generation_config
+                .as_ref()
+                .unwrap()
+                .response_json_schema,
             Some(serde_json::Value::Object(Default::default()))
         );
     }
@@ -5810,5 +5814,68 @@ mod tests {
         expect_that!(usage.output_tokens, eq(Some(80)));
         expect_that!(usage.provider_cache_read_input_tokens, eq(Some(150)));
         expect_that!(usage.provider_cache_write_input_tokens, eq(None::<u32>));
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn test_gcp_vertex_gemini_request_serializes_response_json_schema() {
+        let output_schema = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {
+                "latitude": { "type": ["number", "null"] },
+                "city": { "type": ["string", "null"] }
+            },
+            "required": ["latitude", "city"],
+            "additionalProperties": false
+        });
+
+        for json_mode in [
+            ModelInferenceRequestJsonMode::On,
+            ModelInferenceRequestJsonMode::Strict,
+        ] {
+            let inference_request = ModelInferenceRequest {
+                messages: vec![RequestMessage {
+                    role: Role::User,
+                    content: vec!["San Francisco".to_string().into()],
+                }],
+                json_mode,
+                function_type: FunctionType::Json,
+                output_schema: Some(&output_schema),
+                ..Default::default()
+            };
+            let request = GCPVertexGeminiRequest::new(&inference_request, "gemini-4-neon", false)
+                .await
+                .expect("GCP Vertex Gemini request should build");
+            let serialized =
+                serde_json::to_value(&request).expect("GCP Vertex Gemini request should serialize");
+            expect_that!(
+                serialized,
+                matches_json_literal!({
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                { "text": "San Francisco" }
+                            ]
+                        }
+                    ],
+                    "generationConfig": {
+                        "responseMimeType": "application/json",
+                        "responseJsonSchema": {
+                            "$schema": "http://json-schema.org/draft-07/schema#",
+                            "type": "object",
+                            "properties": {
+                                "latitude": { "type": ["number", "null"] },
+                                "city": { "type": ["string", "null"] }
+                            },
+                            "required": ["latitude", "city"],
+                            "additionalProperties": false
+                        }
+                    }
+                }),
+                "request should serialize `responseJsonSchema` unchanged and omit `responseSchema`"
+            );
+        }
     }
 }
