@@ -2091,10 +2091,20 @@ impl<'a> GCPVertexGeminiRequest<'a> {
         .collect();
         let (tools, tool_config) = prepare_tools(request, model_name)?;
         let (response_mime_type, response_json_schema) = match request.json_mode {
-            ModelInferenceRequestJsonMode::On | ModelInferenceRequestJsonMode::Strict => (
-                Some(GCPVertexGeminiResponseMimeType::ApplicationJson),
-                request.output_schema.cloned(),
-            ),
+            ModelInferenceRequestJsonMode::On | ModelInferenceRequestJsonMode::Strict => {
+                // Vertex ignores `$schema` live and rejects it in batch (BigQuery refuses `$` in field names).
+                let schema = request.output_schema.map(|output_schema| {
+                    let mut schema = output_schema.clone();
+                    if let Some(obj) = schema.as_object_mut() {
+                        obj.remove("$schema");
+                    }
+                    schema
+                });
+                (
+                    Some(GCPVertexGeminiResponseMimeType::ApplicationJson),
+                    schema,
+                )
+            }
             ModelInferenceRequestJsonMode::Off => (None, None),
         };
         let generation_config = Some(GCPVertexGeminiGenerationConfig {
@@ -5863,7 +5873,6 @@ mod tests {
                     "generationConfig": {
                         "responseMimeType": "application/json",
                         "responseJsonSchema": {
-                            "$schema": "http://json-schema.org/draft-07/schema#",
                             "type": "object",
                             "properties": {
                                 "latitude": { "type": ["number", "null"] },
@@ -5874,7 +5883,7 @@ mod tests {
                         }
                     }
                 }),
-                "request should serialize `responseJsonSchema` unchanged and omit `responseSchema`"
+                "request should serialize `responseJsonSchema` without root `$schema` and omit `responseSchema`"
             );
         }
     }
