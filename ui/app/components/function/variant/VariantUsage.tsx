@@ -336,8 +336,6 @@ export function transformVariantUsageData(
     (row) => row.count && Number(row.count) > 0,
   );
 
-  const variantNames = [...new Set(filtered.map((row) => row.variant_name))];
-
   // First group by date
   const groupedByDate = filtered.reduce<UsageDataGroupedByDate>((acc, row) => {
     const { period_start, variant_name, count, input_tokens, output_tokens } =
@@ -375,6 +373,24 @@ export function transformVariantUsageData(
     .slice(0, 10)
     .reverse(); // Reverse back to chronological order for display
 
+  // Derive variantNames strictly from the visible periods
+  const visibleVariantNames = [
+    ...new Set(
+      sortedAndLimited.flatMap((entry) => Object.keys(entry.variants)),
+    ),
+  ].sort();
+
+  // When cost is selected, further filter to variants with at least one non-null cost value
+  // in the visible periods
+  const variantNames =
+    selectedMetric === "cost"
+      ? visibleVariantNames.filter((variantName) =>
+          sortedAndLimited.some(
+            (entry) => entry.variants[variantName]?.cost != null,
+          ),
+        )
+      : visibleVariantNames;
+
   // Convert to Recharts-friendly shape
   const data = sortedAndLimited.map((entry) => {
     const row: VariantUsageData = { date: entry.date };
@@ -402,22 +418,11 @@ export function transformVariantUsageData(
     return row;
   });
 
-  // When cost is selected, filter to only variants with at least one non-null cost value
-  // in the visible periods (sortedAndLimited, not the full groupedByDate)
-  const filteredVariantNames =
-    selectedMetric === "cost"
-      ? variantNames.filter((variantName) =>
-          sortedAndLimited.some(
-            (entry) => entry.variants[variantName]?.cost != null,
-          ),
-        )
-      : variantNames;
-
   const visiblePeriods = new Set(sortedAndLimited.map((entry) => entry.date));
 
   return {
     data,
-    variantNames: filteredVariantNames,
+    variantNames,
     visiblePeriods,
   };
 }

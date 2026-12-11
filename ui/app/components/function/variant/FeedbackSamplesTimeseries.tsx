@@ -29,10 +29,6 @@ export function transformFeedbackTimeseries(
   meansData: FeedbackMeansTimeseriesData[];
   variantNames: string[];
 } {
-  const variantNames = [
-    ...new Set(parsedRows.map((row) => row.variant_name)),
-  ].sort();
-
   // If no data, return empty
   if (parsedRows.length === 0) {
     return { countsData: [], meansData: [], variantNames: [] };
@@ -136,6 +132,17 @@ export function transformFeedbackTimeseries(
 
   // Take only the last 10 periods
   const periodsToShow = filledPeriods.slice(-10);
+
+  // Derive variantNames strictly from the visible periods with non-zero activity
+  const variantNames = [
+    ...new Set(
+      periodsToShow.flatMap((period) =>
+        Object.entries(groupedByDate[period] ?? {})
+          .filter(([, point]) => point.count > 0)
+          .map(([variantName]) => variantName),
+      ),
+    ),
+  ].sort();
 
   // Initialize forward-filled stats
   const lastKnownCounts: Record<string, number> = {};

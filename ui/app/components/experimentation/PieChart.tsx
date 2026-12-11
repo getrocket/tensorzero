@@ -1,5 +1,5 @@
 import { Pie, PieChart, Cell } from "recharts";
-import { memo } from "react";
+import { memo, type ReactNode } from "react";
 
 import {
   Card,
@@ -49,9 +49,11 @@ function CustomTooltipContent({ active, payload }: TooltipProps) {
 export const ExperimentationPieChart = memo(function ExperimentationPieChart({
   variantWeights,
   chartConfig,
+  headerAction,
 }: {
   variantWeights: VariantWeight[];
   chartConfig: Record<string, { label: string; color: string }>;
+  headerAction?: ReactNode;
 }) {
   // Calculate total weight for percentage calculation
   const totalWeight = variantWeights.reduce(
@@ -59,49 +61,65 @@ export const ExperimentationPieChart = memo(function ExperimentationPieChart({
     0,
   );
 
-  // Transform data for the pie chart
-  const data = variantWeights.map((variant) => ({
-    variant_name: variant.variant_name,
-    weight: variant.weight,
-    percentage: `${((variant.weight / totalWeight) * 100).toFixed(1)}%`,
-  }));
+  // Only plot positive-weight slices in the pie so Recharts doesn't draw
+  // dangling label connector lines for zero-weight variants in "Show all" mode
+  const pieData = variantWeights
+    .filter((variant) => variant.weight > 0)
+    .map((variant) => ({
+      variant_name: variant.variant_name,
+      weight: variant.weight,
+      percentage: `${((variant.weight / totalWeight) * 100).toFixed(1)}%`,
+    }));
 
   return (
     <Card>
-      <CardHeader>
-        <CardTitle>Variant Weights</CardTitle>
-        <CardDescription>
-          This chart displays the current sampling probabilities for each
-          variant.
-        </CardDescription>
+      <CardHeader className="flex flex-row items-start justify-between gap-4">
+        <div>
+          <CardTitle>Variant Weights</CardTitle>
+          <CardDescription>
+            This chart displays the current sampling probabilities for each
+            variant.
+          </CardDescription>
+        </div>
+        {headerAction}
       </CardHeader>
       <CardContent>
-        <ChartContainer config={chartConfig}>
-          <PieChart>
-            <Pie
-              data={data}
-              dataKey="weight"
-              nameKey="variant_name"
-              cx="50%"
-              cy="50%"
-              outerRadius={100}
-              label={({ percentage }) => percentage}
-              isAnimationActive={false}
-            >
-              {data.map((entry) => (
-                <Cell
-                  key={`cell-${entry.variant_name}`}
-                  fill={chartConfig[entry.variant_name]?.color}
-                />
-              ))}
-            </Pie>
-            <ChartTooltip content={<CustomTooltipContent />} />
-          </PieChart>
-        </ChartContainer>
-        <ChartLegend
-          items={data.map((d) => d.variant_name)}
-          colors={data.map((d) => chartConfig[d.variant_name]?.color ?? "")}
-        />
+        {variantWeights.length === 0 ? (
+          <div className="text-fg-muted py-8 text-center text-sm">
+            No active variants
+          </div>
+        ) : (
+          <>
+            <ChartContainer config={chartConfig}>
+              <PieChart>
+                <Pie
+                  data={pieData}
+                  dataKey="weight"
+                  nameKey="variant_name"
+                  cx="50%"
+                  cy="50%"
+                  outerRadius={100}
+                  label={({ percentage }) => percentage}
+                  isAnimationActive={false}
+                >
+                  {pieData.map((entry) => (
+                    <Cell
+                      key={`cell-${entry.variant_name}`}
+                      fill={chartConfig[entry.variant_name]?.color}
+                    />
+                  ))}
+                </Pie>
+                <ChartTooltip content={<CustomTooltipContent />} />
+              </PieChart>
+            </ChartContainer>
+            <ChartLegend
+              items={variantWeights.map((v) => v.variant_name)}
+              colors={variantWeights.map(
+                (v) => chartConfig[v.variant_name]?.color ?? "",
+              )}
+            />
+          </>
+        )}
       </CardContent>
     </Card>
   );

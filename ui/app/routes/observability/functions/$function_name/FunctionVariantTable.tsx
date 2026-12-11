@@ -22,6 +22,10 @@ import {
 import { useMemo, useState } from "react";
 import { ChevronUp, ChevronDown, Search } from "lucide-react";
 import { Input } from "~/components/ui/input";
+import {
+  ActiveVariantsToggle,
+  type VariantScope,
+} from "~/components/function/variant/ActiveVariantsToggle";
 import type { VariantCountWithMetadata } from "./variants-data.server";
 
 const columnHelper = createColumnHelper<VariantCountWithMetadata>();
@@ -29,12 +33,29 @@ const columnHelper = createColumnHelper<VariantCountWithMetadata>();
 export default function FunctionVariantTable({
   variant_counts,
   function_name,
+  has_active_filter,
 }: {
   variant_counts: VariantCountWithMetadata[];
   function_name: string;
+  has_active_filter: boolean;
 }) {
   const [sorting, setSorting] = useState<SortingState>([]);
   const [globalFilter, setGlobalFilter] = useState("");
+  const activeCount = useMemo(
+    () => variant_counts.filter((v) => v.is_active).length,
+    [variant_counts],
+  );
+  const [variantScope, setVariantScope] = useState<VariantScope>(() =>
+    has_active_filter && activeCount > 0 ? "active" : "all",
+  );
+
+  const displayedVariants = useMemo(
+    () =>
+      has_active_filter && variantScope === "active"
+        ? variant_counts.filter((v) => v.is_active)
+        : variant_counts,
+    [has_active_filter, variantScope, variant_counts],
+  );
 
   const columns = useMemo(
     () => [
@@ -71,7 +92,7 @@ export default function FunctionVariantTable({
   );
 
   const table = useReactTable({
-    data: variant_counts,
+    data: displayedVariants,
     columns,
     state: {
       sorting,
@@ -86,8 +107,8 @@ export default function FunctionVariantTable({
   });
   return (
     <div>
-      <div className="mb-4">
-        <div className="relative">
+      <div className="mb-4 flex flex-wrap items-center gap-3">
+        <div className="relative min-w-48 flex-1">
           <Search className="text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2" />
           <Input
             type="text"
@@ -97,6 +118,14 @@ export default function FunctionVariantTable({
             className="border-input bg-background focus:ring-ring w-full rounded-md border py-2 pr-4 pl-10 text-sm focus:border-transparent focus:ring-2 focus:outline-none"
           />
         </div>
+        {has_active_filter && (
+          <ActiveVariantsToggle
+            value={variantScope}
+            onValueChange={setVariantScope}
+            activeCount={activeCount}
+            totalCount={variant_counts.length}
+          />
+        )}
       </div>
       <Table>
         <TableHeader>

@@ -21,6 +21,7 @@ import {
 import { FunctionTypeBadge } from "~/components/function/FunctionSelector";
 import { DEFAULT_FUNCTION } from "~/utils/constants";
 import type { FunctionConfig, TimeWindow } from "~/types/tensorzero";
+import { getTensorZeroClient } from "~/utils/tensorzero.server";
 import { fetchVariantsSectionData } from "./variants-data.server";
 import { VariantsSection } from "./VariantsSection";
 import { fetchExperimentationSectionData } from "./experimentation-data.server";
@@ -99,19 +100,30 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   }
 
   const inferenceCountPromise = countInferences(function_name);
+  const variantSamplingProbabilitiesPromise =
+    function_name !== DEFAULT_FUNCTION &&
+    Object.keys(function_config.variants).length > 0
+      ? getTensorZeroClient()
+          .getVariantSamplingProbabilities(function_name)
+          .then((response) => response.probabilities)
+      : null;
 
   return {
     function_name,
     function_config,
-    variantsData: fetchVariantsSectionData({ function_name, function_config }),
-    experimentationData:
-      function_name !== DEFAULT_FUNCTION
-        ? fetchExperimentationSectionData({
-            function_name,
-            function_config,
-            time_granularity: feedback_time_granularity,
-          })
-        : null,
+    variantsData: fetchVariantsSectionData({
+      function_name,
+      function_config,
+      variantSamplingProbabilitiesPromise,
+    }),
+    experimentationData: variantSamplingProbabilitiesPromise
+      ? fetchExperimentationSectionData({
+          function_name,
+          function_config,
+          time_granularity: feedback_time_granularity,
+          variantSamplingProbabilitiesPromise,
+        })
+      : null,
     throughputData: fetchThroughputSectionData({
       function_name,
       time_granularity: throughput_time_granularity,

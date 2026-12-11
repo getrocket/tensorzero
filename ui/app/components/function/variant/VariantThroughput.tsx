@@ -159,10 +159,6 @@ export function transformVariantThroughput(parsedRows: VariantThroughput[]): {
   data: VariantThroughputData[];
   variantNames: string[];
 } {
-  const variantNames = [
-    ...new Set(parsedRows.map((row) => row.variant_name)),
-  ].sort();
-
   // Group by date
   const groupedByDate = parsedRows.reduce<
     Record<string, Record<string, number>>
@@ -177,17 +173,26 @@ export function transformVariantThroughput(parsedRows: VariantThroughput[]): {
     return acc;
   }, {});
 
-  // Convert to array and sort by date
-  const data = Object.entries(groupedByDate)
-    .map(([date, variants]) => {
-      const row: VariantThroughputData = { date };
-      variantNames.forEach((variant) => {
-        row[variant] = variants[variant] ?? 0;
-      });
-      return row;
-    })
-    .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
-    .slice(-10); // Take only the 10 most recent periods
+  // Sort chronologically and take only the 10 most recent periods
+  const sortedAndLimited = Object.entries(groupedByDate)
+    .sort(([a], [b]) => new Date(a).getTime() - new Date(b).getTime())
+    .slice(-10);
+
+  // Derive variantNames strictly from the visible periods
+  const variantNames = [
+    ...new Set(
+      sortedAndLimited.flatMap(([, variants]) => Object.keys(variants)),
+    ),
+  ].sort();
+
+  // Convert to Recharts-friendly shape
+  const data = sortedAndLimited.map(([date, variants]) => {
+    const row: VariantThroughputData = { date };
+    variantNames.forEach((variant) => {
+      row[variant] = variants[variant] ?? 0;
+    });
+    return row;
+  });
 
   return {
     data,

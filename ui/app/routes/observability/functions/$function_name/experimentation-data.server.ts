@@ -1,5 +1,9 @@
 import { getTensorZeroClient } from "~/utils/tensorzero.server";
-import type { FunctionConfig, TimeWindow } from "~/types/tensorzero";
+import type {
+  FunctionConfig,
+  GetVariantSamplingProbabilitiesResponse,
+  TimeWindow,
+} from "~/types/tensorzero";
 
 export type ExperimentationSectionData = {
   feedback_timeseries:
@@ -11,19 +15,23 @@ export type ExperimentationSectionData = {
         >
       >
     | undefined;
-  variant_sampling_probabilities: Awaited<
-    ReturnType<
-      ReturnType<typeof getTensorZeroClient>["getVariantSamplingProbabilities"]
-    >
-  >["probabilities"];
+  variant_sampling_probabilities: GetVariantSamplingProbabilitiesResponse["probabilities"];
 };
 
 export async function fetchExperimentationSectionData(params: {
   function_name: string;
   function_config: FunctionConfig;
   time_granularity: TimeWindow;
+  variantSamplingProbabilitiesPromise: Promise<
+    GetVariantSamplingProbabilitiesResponse["probabilities"]
+  >;
 }): Promise<ExperimentationSectionData> {
-  const { function_name, function_config, time_granularity } = params;
+  const {
+    function_name,
+    function_config,
+    time_granularity,
+    variantSamplingProbabilitiesPromise,
+  } = params;
 
   const client = getTensorZeroClient();
 
@@ -46,9 +54,7 @@ export async function fetchExperimentationSectionData(params: {
             max_periods: 10,
           })
         : Promise.resolve(undefined),
-      client
-        .getVariantSamplingProbabilities(function_name)
-        .then((response) => response.probabilities),
+      variantSamplingProbabilitiesPromise,
     ]);
 
   return { feedback_timeseries, variant_sampling_probabilities };

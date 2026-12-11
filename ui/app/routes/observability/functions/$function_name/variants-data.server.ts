@@ -1,6 +1,7 @@
 import { getTensorZeroClient } from "~/utils/tensorzero.server";
 import type {
   FunctionConfig,
+  GetVariantSamplingProbabilitiesResponse,
   InferenceCountByVariant,
 } from "~/types/tensorzero";
 import { DEFAULT_FUNCTION } from "~/utils/constants";
@@ -12,22 +13,38 @@ export type VariantCountWithMetadata = Omit<
   inference_count: number;
   type: string;
   weight: number | null;
+  is_active: boolean;
 };
 
 export interface VariantsSectionData {
   variant_counts: VariantCountWithMetadata[];
+  has_active_filter: boolean;
 }
 
 export async function fetchVariantsSectionData(params: {
   function_name: string;
   function_config: FunctionConfig;
+  variantSamplingProbabilitiesPromise: Promise<
+    GetVariantSamplingProbabilitiesResponse["probabilities"]
+  > | null;
 }): Promise<VariantsSectionData> {
-  const { function_name, function_config } = params;
+  const {
+    function_name,
+    function_config,
+    variantSamplingProbabilitiesPromise,
+  } = params;
 
   const client = getTensorZeroClient();
-  const variant_counts = await client.getInferenceCount(function_name, {
-    groupBy: "variant",
-  });
+  const [variant_counts, samplingProbabilities] = await Promise.all([
+    client.getInferenceCount(function_name, {
+      groupBy: "variant",
+    }),
+    variantSamplingProbabilitiesPromise ?? Promise.resolve(null),
+  ]);
+
+  const hasActiveFilter = samplingProbabilities !== null;
+  const isVariantActive = (variantName: string): boolean =>
+    hasActiveFilter && (samplingProbabilities[variantName] ?? 0) > 0;
 
   const observedVariants = new Set<string>();
   const variant_counts_with_metadata = (
@@ -46,6 +63,7 @@ export async function fetchVariantsSectionData(params: {
         function_name === DEFAULT_FUNCTION
           ? null
           : (variant_config?.inner.weight ?? null),
+      is_active: isVariantActive(variant_count.variant_name),
     };
   });
 
@@ -61,10 +79,14 @@ export async function fetchVariantsSectionData(params: {
           last_used_at: "",
           type: variant_config.inner.type,
           weight: variant_config.inner.weight,
+          is_active: isVariantActive(variant_name),
         });
       }
     }
   }
 
-  return { variant_counts: variant_counts_with_metadata };
+  return {
+    variant_counts: variant_counts_with_metadata,
+    has_active_filter: hasActiveFilter,
+  };
 }

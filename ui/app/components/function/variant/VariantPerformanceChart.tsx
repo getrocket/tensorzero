@@ -159,10 +159,6 @@ export function transformVariantPerformances(
   // Remove rows with n=0 inferences
   const filtered = parsedRows.filter((row) => row.count > 0);
 
-  const variantNames = [
-    ...new Set(filtered.map((row) => row.variant_name)),
-  ].sort();
-
   // First group by date
   const groupedByDate = filtered.reduce<PerformanceDataGroupedByDate>(
     (acc, row) => {
@@ -195,6 +191,13 @@ export function transformVariantPerformances(
     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
     .slice(0, 10)
     .reverse(); // Reverse back to chronological order for display
+
+  // Derive variantNames strictly from the visible periods
+  const variantNames = [
+    ...new Set(
+      sortedAndLimited.flatMap((entry) => Object.keys(entry.variants)),
+    ),
+  ].sort();
 
   // Convert to Recharts-friendly shape
   const data = sortedAndLimited.map((entry) => {

@@ -149,4 +149,52 @@ describe("transformVariantPerformances", () => {
       "llama_8b_initial_prompt",
     ]);
   });
+
+  test("excludes historical variants outside the 10 most recent periods", () => {
+    const input: VariantPerformanceRow[] = [
+      // Older periods (outside the 10 most recent) with a retired variant
+      {
+        period_start: "2024-10-01",
+        variant_name: "retired_variant",
+        count: 50,
+        avg_metric: 0.7,
+        stdev: 0.2,
+        ci_error: 0.05,
+      },
+      {
+        period_start: "2024-10-08",
+        variant_name: "retired_variant",
+        count: 40,
+        avg_metric: 0.65,
+        stdev: 0.2,
+        ci_error: 0.06,
+      },
+      // 10 most recent periods with only active_variant
+      ...Array.from({ length: 10 }, (_, i) => ({
+        period_start: `2024-11-${String(i + 1).padStart(2, "0")}`,
+        variant_name: "active_variant",
+        count: 20,
+        avg_metric: 0.8,
+        stdev: 0.1,
+        ci_error: 0.04,
+      })),
+      // Zero-count row in a visible period should also be excluded
+      {
+        period_start: "2024-11-10",
+        variant_name: "zero_count_variant",
+        count: 0,
+        avg_metric: 0,
+        stdev: 0,
+        ci_error: 0,
+      },
+    ];
+
+    const { data, variantNames } = transformVariantPerformances(input);
+    expect(data).toHaveLength(10);
+    expect(variantNames).toEqual(["active_variant"]);
+    for (const row of data) {
+      expect(row).not.toHaveProperty("retired_variant");
+      expect(row).not.toHaveProperty("zero_count_variant");
+    }
+  });
 });

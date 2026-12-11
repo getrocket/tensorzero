@@ -38,6 +38,7 @@ export function VariantsSection({
             <FunctionVariantTable
               variant_counts={data.variant_counts}
               function_name={functionName}
+              has_active_filter={data.has_active_filter}
             />
           )}
         </Await>

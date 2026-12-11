@@ -7,7 +7,11 @@ import {
   type VariantWeight,
 } from "~/components/experimentation/PieChart";
 import { DEFAULT_FUNCTION } from "~/utils/constants";
-import { memo } from "react";
+import { memo, useState } from "react";
+import {
+  ActiveVariantsToggle,
+  type VariantScope,
+} from "~/components/function/variant/ActiveVariantsToggle";
 import { FeedbackCountsTimeseries } from "~/components/function/variant/FeedbackCountsTimeseries";
 import { FeedbackMeansTimeseries } from "~/components/function/variant/FeedbackMeansTimeseries";
 import { useTimeGranularityParam } from "~/hooks/use-time-granularity-param";
@@ -33,11 +37,6 @@ export const FunctionExperimentation = memo(function FunctionExperimentation({
     "week",
   );
 
-  // Don't render experimentation section for the default function
-  if (functionName === DEFAULT_FUNCTION) {
-    return null;
-  }
-
   // Convert the probabilities from the loader to VariantWeight format
   const variantWeights: VariantWeight[] = Object.entries(
     variantSamplingProbabilities,
@@ -54,10 +53,23 @@ export const FunctionExperimentation = memo(function FunctionExperimentation({
     }))
     .sort((a, b) => a.variant_name.localeCompare(b.variant_name));
 
+  const activeVariantWeights = variantWeights.filter((v) => v.weight > 0);
+  const [weightsScope, setWeightsScope] = useState<VariantScope>(() =>
+    activeVariantWeights.length > 0 ? "active" : "all",
+  );
+
+  // Don't render experimentation section for the default function
+  if (functionName === DEFAULT_FUNCTION) {
+    return null;
+  }
+
   // Don't render if there are no variant weights
   if (variantWeights.length === 0) {
     return null;
   }
+
+  const displayedVariantWeights =
+    weightsScope === "active" ? activeVariantWeights : variantWeights;
 
   // Transform feedback timeseries data once for both charts
   const shouldShowTimeseries =
@@ -76,10 +88,9 @@ export const FunctionExperimentation = memo(function FunctionExperimentation({
       : "";
 
   // Create a centralized chart config to ensure consistent colors across all panels
-  // Use union of variant names from current weights and historical feedback data
-  // to handle recently disabled variants that still appear in historical timeseries
+  // Use union of displayed weights and active feedback timeseries variants
   const allVariantNames = new Set([
-    ...variantWeights.map((v) => v.variant_name),
+    ...displayedVariantWeights.map((v) => v.variant_name),
     ...variantNames,
   ]);
   const sortedVariantNames = Array.from(allVariantNames).sort((a, b) =>
@@ -109,8 +120,16 @@ export const FunctionExperimentation = memo(function FunctionExperimentation({
       )}
       <TabsContent value="weights">
         <ExperimentationPieChart
-          variantWeights={variantWeights}
+          variantWeights={displayedVariantWeights}
           chartConfig={chartConfig}
+          headerAction={
+            <ActiveVariantsToggle
+              value={weightsScope}
+              onValueChange={setWeightsScope}
+              activeCount={activeVariantWeights.length}
+              totalCount={variantWeights.length}
+            />
+          }
         />
       </TabsContent>
       {shouldShowTimeseries && (
