@@ -20,3 +20,24 @@ export type * from "@tensorzero/tensorzero-node";
 export interface AutopilotStatusResponse {
   enabled: boolean;
 }
+
+export interface ExperimentationWeightsConfig {
+  candidate_variants: Record<string, number>;
+  fallback_variants: string[];
+}
+
+export interface GetExperimentationWeightsResponse {
+  function_name: string;
+  can_override: boolean;
+  override_disabled_reason?: string;
+  is_overridden: boolean;
+  available_variants: string[];
+  base_weights?: ExperimentationWeightsConfig;
+  effective_weights?: ExperimentationWeightsConfig;
+  updated_at?: string;
+}
+
+export interface UpdateExperimentationWeightsRequest {
+  candidate_variants: Record<string, number>;
+  fallback_variants: string[];
+}

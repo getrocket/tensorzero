@@ -4,7 +4,7 @@
     reason = "definition and implementation module for SwappableAppStateData"
 )]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -42,6 +42,9 @@ use crate::db::clickhouse::migration_manager::{self, RunMigrationManagerArgs};
 use crate::db::delegating_connection::{DelegatingDatabaseConnection, PrimaryDatastore};
 use crate::db::postgres::PostgresConnectionInfo;
 use crate::db::postgres::batching::PostgresBatchSender;
+use crate::db::postgres::experimentation_overrides::{
+    ExperimentationWeightOverride, list_experimentation_weight_overrides,
+};
 use crate::db::rate_limiting::DisabledRateLimitQueries;
 use crate::db::valkey::ValkeyConnectionInfo;
 use crate::endpoints;
@@ -143,6 +146,11 @@ impl Drop for GatewayHandle {
 /// from this struct.
 struct LiveState {
     config: Arc<Config>,
+    /// Original config loaded from TOML (or DB config swap) before runtime
+    /// experimentation weight overrides are applied.
+    base_config: Arc<Config>,
+    /// Currently applied per-function experimentation weight overrides.
+    experimentation_overrides: Arc<BTreeMap<String, ExperimentationWeightOverride>>,
     runtime_overlay: Arc<RuntimeOverlay>,
     http_client: TensorzeroHttpClient,
     valkey_connection_info: ValkeyConnectionInfo,
@@ -308,7 +316,9 @@ pub type AppState = LatestAppStateData;
 /// Building this succeeds before any database transaction is committed,
 /// so a failure here is still fully recoverable.
 pub struct PreparedConfigSwap {
+    base_config: Arc<Config>,
     config: Arc<Config>,
+    experimentation_overrides: Arc<BTreeMap<String, ExperimentationWeightOverride>>,
     runtime_overlay: Arc<RuntimeOverlay>,
     http_client: TensorzeroHttpClient,
     valkey_connection_info: ValkeyConnectionInfo,
@@ -322,6 +332,39 @@ impl PreparedConfigSwap {
     pub fn config(&self) -> &Arc<Config> {
         &self.config
     }
+}
+
+fn build_overridden_config(
+    base_config: &Config,
+    overrides: &BTreeMap<String, ExperimentationWeightOverride>,
+) -> Result<Arc<Config>, Error> {
+    let mut functions = base_config.functions.clone();
+    for (function_name, override_entry) in overrides {
+        let Some(base_func) = base_config.functions.get(function_name) else {
+            return Err(Error::new(ErrorDetails::Config {
+                message: format!(
+                    "Stored experimentation weight override references unknown function `{function_name}`."
+                ),
+            }));
+        };
+        let updated_func = base_func
+            .with_static_experimentation_override(
+                &override_entry.candidate_variants,
+                &override_entry.fallback_variants,
+            )
+            .map_err(|e| {
+                Error::new(ErrorDetails::Config {
+                    message: format!(
+                        "Stored experimentation weight override for function `{function_name}` is invalid: {e}"
+                    ),
+                })
+            })?;
+        functions.insert(function_name.clone(), Arc::new(updated_func));
+    }
+
+    let mut new_config = Config::clone(base_config);
+    new_config.functions = functions;
+    Ok(Arc::new(new_config))
 }
 
 impl SwappableAppStateData {
@@ -345,7 +388,7 @@ impl SwappableAppStateData {
         db: &impl ConfigQueries,
     ) -> Result<PreparedConfigSwap, DelayedError> {
         let (config, runtime_overlay) = Box::pin(unwritten.into_config(db)).await?;
-        let config = Arc::new(config);
+        let base_config = Arc::new(config);
         let runtime_overlay = Arc::new(runtime_overlay);
 
         let valkey_connection_info =
@@ -356,25 +399,42 @@ impl SwappableAppStateData {
         )
         .await?;
         let primary_datastore = PrimaryDatastore::resolve(
-            &config.gateway.observability,
+            &base_config.gateway.observability,
             &self.deferred_shutdown.clickhouse_connection_info,
             &self.deferred_shutdown.postgres_connection_info,
         )?;
         let cache_manager = CacheManager::new_from_connections(
             &valkey_cache_connection_info,
             &self.deferred_shutdown.clickhouse_connection_info,
-            &config.gateway.cache,
+            &base_config.gateway.cache,
             primary_datastore,
         )?;
         let rate_limiting_manager = Arc::new(RateLimitingManager::new_from_connections(
-            Arc::new(config.rate_limiting.clone()),
+            Arc::new(base_config.rate_limiting.clone()),
             &valkey_connection_info,
             &self.deferred_shutdown.postgres_connection_info,
         )?);
-        let http_client = config.http_client.clone();
+        let http_client = base_config.http_client.clone();
+
+        // Apply active Postgres weight overrides up front so conflicting swaps fail before commit
+        // and `swap_config` remains a single infallible store.
+        let experimentation_overrides = self.live_state.load().experimentation_overrides.clone();
+        let config = if experimentation_overrides.is_empty() {
+            Arc::clone(&base_config)
+        } else {
+            build_overridden_config(&base_config, experimentation_overrides.as_ref()).map_err(
+                |e| {
+                    DelayedError::new(ErrorDetails::Config {
+                        message: e.to_string(),
+                    })
+                },
+            )?
+        };
 
         Ok(PreparedConfigSwap {
+            base_config,
             config,
+            experimentation_overrides,
             runtime_overlay,
             http_client,
             valkey_connection_info,
@@ -395,7 +455,9 @@ impl SwappableAppStateData {
     /// [`Self::prepare_config_swap`].
     pub fn swap_config(&self, prepared: PreparedConfigSwap) {
         self.live_state.store(Arc::new(LiveState {
+            base_config: prepared.base_config,
             config: prepared.config,
+            experimentation_overrides: prepared.experimentation_overrides,
             runtime_overlay: prepared.runtime_overlay,
             http_client: prepared.http_client,
             valkey_connection_info: prepared.valkey_connection_info,
@@ -404,6 +466,77 @@ impl SwappableAppStateData {
             primary_datastore: prepared.primary_datastore,
             rate_limiting_manager: prepared.rate_limiting_manager,
         }));
+    }
+
+    /// Returns the base config (git TOML / pre-override snapshot).
+    pub fn base_config(&self) -> Arc<Config> {
+        self.live_state.load().base_config.clone()
+    }
+
+    /// Rebuilds the active `Config` from `base_config` + `overrides` and atomically
+    /// swaps `LiveState` without rebuilding HTTP, Valkey, cache, or rate-limiter clients.
+    /// No-ops if `overrides` equals the currently applied override map.
+    pub fn apply_experimentation_overrides(
+        &self,
+        overrides: BTreeMap<String, ExperimentationWeightOverride>,
+    ) -> Result<(), Error> {
+        let current = self.live_state.load_full();
+        if current.experimentation_overrides.as_ref() == &overrides {
+            return Ok(());
+        }
+
+        let overrides = Arc::new(overrides);
+        let mut apply_error: Option<Error> = None;
+        self.live_state.rcu(|state| {
+            apply_error = None;
+            if state.experimentation_overrides.as_ref() == overrides.as_ref() {
+                return Arc::clone(state);
+            }
+
+            let next_config = if overrides.is_empty() {
+                Ok(Arc::clone(&state.base_config))
+            } else {
+                build_overridden_config(&state.base_config, overrides.as_ref())
+            };
+
+            match next_config {
+                Ok(new_config) => Arc::new(LiveState {
+                    config: new_config,
+                    base_config: Arc::clone(&state.base_config),
+                    experimentation_overrides: Arc::clone(&overrides),
+                    runtime_overlay: Arc::clone(&state.runtime_overlay),
+                    http_client: state.http_client.clone(),
+                    valkey_connection_info: state.valkey_connection_info.clone(),
+                    valkey_cache_connection_info: state.valkey_cache_connection_info.clone(),
+                    cache_manager: state.cache_manager.clone(),
+                    primary_datastore: state.primary_datastore,
+                    rate_limiting_manager: Arc::clone(&state.rate_limiting_manager),
+                }),
+                Err(e) => {
+                    apply_error = Some(e);
+                    Arc::clone(state)
+                }
+            }
+        });
+
+        if let Some(err) = apply_error {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Loads all experimentation weight overrides from Postgres (if enabled) and applies them.
+    pub async fn sync_experimentation_overrides_from_postgres(&self) -> Result<(), Error> {
+        let Some(pool) = self.deferred_shutdown.postgres_connection_info.get_pool() else {
+            return Ok(());
+        };
+        let rows = list_experimentation_weight_overrides(pool).await?;
+        let overrides: BTreeMap<String, ExperimentationWeightOverride> = rows
+            .into_iter()
+            .map(|row| (row.function_name.clone(), row))
+            .collect();
+        self.apply_experimentation_overrides(overrides)?;
+        Ok(())
     }
 
     /// Load the latest config snapshot, producing a concrete `AppStateData`.
@@ -604,7 +737,9 @@ impl GatewayHandle {
         )
         .expect("Should be able to construct CacheManager");
         let live_state = Arc::new(ArcSwap::from_pointee(LiveState {
+            base_config: config.clone(),
             config: config.clone(),
+            experimentation_overrides: Arc::new(BTreeMap::new()),
             runtime_overlay: Arc::new(RuntimeOverlay::default()),
             http_client,
             valkey_connection_info: ValkeyConnectionInfo::Disabled,
@@ -812,7 +947,9 @@ impl GatewayHandle {
         }
 
         let live_state = Arc::new(ArcSwap::from_pointee(LiveState {
+            base_config: config.clone(),
             config: config.clone(),
+            experimentation_overrides: Arc::new(BTreeMap::new()),
             runtime_overlay,
             http_client,
             valkey_connection_info,
@@ -854,7 +991,9 @@ impl SwappableAppStateData {
     fn disabled_for_shutdown_placeholder(&self) -> Self {
         let current = self.live_state.load_full();
         let live_state = Arc::new(ArcSwap::from_pointee(LiveState {
+            base_config: current.base_config.clone(),
             config: current.config.clone(),
+            experimentation_overrides: Arc::new(BTreeMap::new()),
             runtime_overlay: current.runtime_overlay.clone(),
             http_client: current.config.http_client.clone(),
             valkey_connection_info: ValkeyConnectionInfo::Disabled,

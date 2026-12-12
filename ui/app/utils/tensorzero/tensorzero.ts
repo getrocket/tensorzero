@@ -50,6 +50,7 @@ import type {
   GetEvaluationStatisticsResponse,
   GetEvaluationUsageStatisticsResponse,
   GetEvaluationRunMetadataResponse,
+  GetExperimentationWeightsResponse,
   GetFeedbackBoundsResponse,
   GetFeedbackByTargetIdResponse,
   GetFunctionThroughputByVariantResponse,
@@ -100,6 +101,7 @@ import type {
   UpdateDatapointsMetadataRequest,
   UpdateDatapointsRequest,
   UpdateDatapointsResponse,
+  UpdateExperimentationWeightsRequest,
   ValidateConfigTomlRequest,
   ValidateConfigTomlResponse,
   VariantPerformancesResponse,
@@ -880,6 +882,50 @@ export class TensorZeroClient extends BaseTensorZeroClient {
       this.handleHttpError({ message, response });
     }
     return (await response.json()) as GetVariantSamplingProbabilitiesResponse;
+  }
+
+  async getExperimentationWeights(
+    functionName: string,
+  ): Promise<GetExperimentationWeightsResponse> {
+    const endpoint = `/internal/functions/${encodeURIComponent(functionName)}/experimentation_weights`;
+
+    const response = await this.fetch(endpoint, { method: "GET" });
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return (await response.json()) as GetExperimentationWeightsResponse;
+  }
+
+  async updateExperimentationWeights(
+    functionName: string,
+    body: UpdateExperimentationWeightsRequest,
+  ): Promise<GetExperimentationWeightsResponse> {
+    const endpoint = `/internal/functions/${encodeURIComponent(functionName)}/experimentation_weights`;
+
+    const response = await this.fetch(endpoint, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return (await response.json()) as GetExperimentationWeightsResponse;
+  }
+
+  async clearExperimentationWeights(
+    functionName: string,
+  ): Promise<GetExperimentationWeightsResponse> {
+    const endpoint = `/internal/functions/${encodeURIComponent(functionName)}/experimentation_weights`;
+
+    const response = await this.fetch(endpoint, { method: "DELETE" });
+    if (!response.ok) {
+      const message = await this.getErrorText(response);
+      this.handleHttpError({ message, response });
+    }
+    return (await response.json()) as GetExperimentationWeightsResponse;
   }
 
   /**

@@ -21,6 +21,7 @@ pub mod deployment_queries;
 pub mod dicl_queries;
 pub mod evaluation_queries;
 pub mod experimentation;
+pub mod experimentation_overrides;
 pub mod feedback;
 mod file_writes;
 pub mod function_config_writes;

@@ -26,6 +26,12 @@ pub fn build_internal_non_otel_enabled_routes() -> Router<SwappableAppStateData>
             get(endpoints::variant_probabilities::get_variant_sampling_probabilities_by_function_handler),
         )
         .route(
+            "/internal/functions/{function_name}/experimentation_weights",
+            get(endpoints::internal::experimentation_weights::get_experimentation_weights_handler)
+                .put(endpoints::internal::experimentation_weights::update_experimentation_weights_handler)
+                .delete(endpoints::internal::experimentation_weights::clear_experimentation_weights_handler),
+        )
+        .route(
             "/internal/functions/{function_name}/metrics",
             get(endpoints::functions::internal::get_function_metrics_handler),
         )

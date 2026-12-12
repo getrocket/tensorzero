@@ -50,10 +50,14 @@ export const ExperimentationPieChart = memo(function ExperimentationPieChart({
   variantWeights,
   chartConfig,
   headerAction,
+  description,
+  footer,
 }: {
   variantWeights: VariantWeight[];
   chartConfig: Record<string, { label: string; color: string }>;
   headerAction?: ReactNode;
+  description?: string;
+  footer?: ReactNode;
 }) {
   // Calculate total weight for percentage calculation
   const totalWeight = variantWeights.reduce(
@@ -77,8 +81,8 @@ export const ExperimentationPieChart = memo(function ExperimentationPieChart({
         <div>
           <CardTitle>Variant Weights</CardTitle>
           <CardDescription>
-            This chart displays the current sampling probabilities for each
-            variant.
+            {description ??
+              "This chart displays the current sampling probabilities for each variant."}
           </CardDescription>
         </div>
         {headerAction}
@@ -120,6 +124,7 @@ export const ExperimentationPieChart = memo(function ExperimentationPieChart({
             />
           </>
         )}
+        {footer}
       </CardContent>
     </Card>
   );

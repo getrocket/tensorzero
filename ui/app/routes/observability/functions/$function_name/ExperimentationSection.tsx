@@ -52,6 +52,7 @@ export function ExperimentationSection({
               functionName={functionName}
               feedbackTimeseries={data.feedback_timeseries}
               variantSamplingProbabilities={data.variant_sampling_probabilities}
+              experimentationWeights={data.experimentation_weights}
             />
           )}
         </Await>

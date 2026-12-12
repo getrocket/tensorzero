@@ -5,6 +5,7 @@ pub mod config;
 pub mod config_toml;
 pub mod count_inferences;
 pub mod evaluations;
+pub mod experimentation_weights;
 pub mod inference_count;
 pub mod inference_metadata;
 pub mod model_inferences;

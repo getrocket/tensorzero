@@ -1,29 +1,36 @@
 import type {
   CumulativeFeedbackTimeSeriesPoint,
   FunctionConfig,
+  GetExperimentationWeightsResponse,
 } from "~/types/tensorzero";
 import {
   ExperimentationPieChart,
   type VariantWeight,
 } from "~/components/experimentation/PieChart";
 import { DEFAULT_FUNCTION } from "~/utils/constants";
-import { memo, useState } from "react";
+import { memo, useCallback, useState } from "react";
 import {
   ActiveVariantsToggle,
   type VariantScope,
 } from "~/components/function/variant/ActiveVariantsToggle";
 import { FeedbackCountsTimeseries } from "~/components/function/variant/FeedbackCountsTimeseries";
 import { FeedbackMeansTimeseries } from "~/components/function/variant/FeedbackMeansTimeseries";
+import { useSnapshotHash } from "~/hooks/use-snapshot-hash";
 import { useTimeGranularityParam } from "~/hooks/use-time-granularity-param";
 import { transformFeedbackTimeseries } from "~/components/function/variant/FeedbackSamplesTimeseries";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "~/components/ui/tabs";
 import { CHART_COLORS } from "~/utils/chart";
+import {
+  ExperimentationWeightsControls,
+  ExperimentationWeightsEditor,
+} from "./ExperimentationWeightsEditor";
 
 interface FunctionExperimentationProps {
   functionConfig: FunctionConfig;
   functionName: string;
   feedbackTimeseries?: CumulativeFeedbackTimeSeriesPoint[];
   variantSamplingProbabilities: { [key in string]?: number };
+  experimentationWeights?: GetExperimentationWeightsResponse;
 }
 
 export const FunctionExperimentation = memo(function FunctionExperimentation({
@@ -31,7 +38,15 @@ export const FunctionExperimentation = memo(function FunctionExperimentation({
   functionName,
   feedbackTimeseries,
   variantSamplingProbabilities,
+  experimentationWeights,
 }: FunctionExperimentationProps) {
+  const snapshotHash = useSnapshotHash();
+  const [isEditingWeights, setIsEditingWeights] = useState(false);
+  const handleCloseEditor = useCallback(() => setIsEditingWeights(false), []);
+  const handleToggleEditor = useCallback(
+    () => setIsEditingWeights((prev) => !prev),
+    [],
+  );
   const [timeGranularity, onTimeGranularityChange] = useTimeGranularityParam(
     "cumulative_feedback_time_granularity",
     "week",
@@ -122,13 +137,37 @@ export const FunctionExperimentation = memo(function FunctionExperimentation({
         <ExperimentationPieChart
           variantWeights={displayedVariantWeights}
           chartConfig={chartConfig}
+          description={
+            experimentationWeights?.is_overridden && !snapshotHash
+              ? "Current sampling probabilities — overridden from filesystem config."
+              : undefined
+          }
           headerAction={
-            <ActiveVariantsToggle
-              value={weightsScope}
-              onValueChange={setWeightsScope}
-              activeCount={activeVariantWeights.length}
-              totalCount={variantWeights.length}
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              {experimentationWeights && !snapshotHash && (
+                <ExperimentationWeightsControls
+                  weights={experimentationWeights}
+                  isEditing={isEditingWeights}
+                  onToggleEditor={handleToggleEditor}
+                />
+              )}
+              <ActiveVariantsToggle
+                value={weightsScope}
+                onValueChange={setWeightsScope}
+                activeCount={activeVariantWeights.length}
+                totalCount={variantWeights.length}
+              />
+            </div>
+          }
+          footer={
+            isEditingWeights && experimentationWeights && !snapshotHash ? (
+              <ExperimentationWeightsEditor
+                weights={experimentationWeights}
+                scope={weightsScope}
+                onScopeChange={setWeightsScope}
+                onClose={handleCloseEditor}
+              />
+            ) : undefined
           }
         />
       </TabsContent>

@@ -8,7 +8,10 @@ use crate::config::{
 };
 #[cfg(feature = "pyo3")]
 use crate::error::IMPOSSIBLE_ERROR_MESSAGE;
-use crate::experimentation::{ExperimentationConfig, ExperimentationConfigWithNamespaces};
+use crate::experimentation::{
+    ExperimentationConfig, ExperimentationConfigWithNamespaces, StaticExperimentationConfig,
+    WeightedVariants,
+};
 #[cfg(feature = "pyo3")]
 use crate::inference::types::pyo3_helpers::serialize_to_dict;
 #[cfg(feature = "pyo3")]
@@ -25,7 +28,7 @@ use pyo3::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tracing::instrument;
 use uuid::Uuid;
@@ -190,6 +193,107 @@ impl FunctionConfig {
             FunctionConfig::Chat(config) => &config.experimentation,
             FunctionConfig::Json(config) => &config.experimentation,
         }
+    }
+
+    /// Returns the static experimentation weights (`candidate_variants`, `fallback_variants`)
+    /// if this function uses `Static` experimentation without adaptive namespaces.
+    pub fn static_experimentation_weights(&self) -> Option<(BTreeMap<String, f64>, Vec<String>)> {
+        let existing_exp = self.experimentation_with_namespaces();
+        if existing_exp.namespaces.values().any(|exp| {
+            !matches!(
+                exp,
+                ExperimentationConfig::Static(_) | ExperimentationConfig::Default
+            )
+        }) {
+            return None;
+        }
+        match &existing_exp.base {
+            ExperimentationConfig::Static(static_cfg) => Some((
+                static_cfg.candidate_variants.inner().clone(),
+                static_cfg.fallback_variants.clone(),
+            )),
+            ExperimentationConfig::Default | ExperimentationConfig::Adaptive(_) => None,
+            #[cfg(test)]
+            ExperimentationConfig::AlwaysFails(_) => None,
+        }
+    }
+
+    /// Validates a static experimentation weight override against this function's loaded variants
+    /// and returns a cloned `FunctionConfig` with its base experimentation replaced.
+    pub fn with_static_experimentation_override(
+        &self,
+        candidate_variants: &BTreeMap<String, f64>,
+        fallback_variants: &[String],
+    ) -> Result<Self, Error> {
+        let existing_exp = self.experimentation_with_namespaces();
+        if !matches!(existing_exp.base, ExperimentationConfig::Static(_)) {
+            return Err(Error::new(ErrorDetails::InvalidRequest {
+                message: "Experimentation weight overrides are only supported for static experimentation configs.".to_string(),
+            }));
+        }
+
+        let static_config = StaticExperimentationConfig {
+            candidate_variants: WeightedVariants::from_map(candidate_variants.clone()),
+            fallback_variants: fallback_variants.to_vec(),
+        };
+        static_config.validate(self.variants()).map_err(|e| {
+            Error::new(ErrorDetails::InvalidRequest {
+                message: e.to_string(),
+            })
+        })?;
+
+        let mut cloned_namespaces = HashMap::with_capacity(existing_exp.namespaces.len());
+        for (ns, exp) in &existing_exp.namespaces {
+            let cloned_exp = match exp {
+                ExperimentationConfig::Default => ExperimentationConfig::Default,
+                ExperimentationConfig::Static(s) => ExperimentationConfig::Static(s.clone()),
+                ExperimentationConfig::Adaptive(_) => {
+                    return Err(Error::new(ErrorDetails::InvalidRequest {
+                        message: format!(
+                            "Cannot override experimentation weights on a function with adaptive namespace `{ns}`."
+                        ),
+                    }));
+                }
+                #[cfg(test)]
+                ExperimentationConfig::AlwaysFails(_) => {
+                    return Err(Error::new(ErrorDetails::InvalidRequest {
+                        message: format!(
+                            "Cannot override experimentation weights on a function with test namespace `{ns}`."
+                        ),
+                    }));
+                }
+            };
+            cloned_namespaces.insert(ns.clone(), cloned_exp);
+        }
+
+        let experimentation = ExperimentationConfigWithNamespaces {
+            base: ExperimentationConfig::Static(static_config),
+            namespaces: cloned_namespaces,
+        };
+
+        Ok(match self {
+            FunctionConfig::Chat(chat) => FunctionConfig::Chat(FunctionConfigChat {
+                variants: chat.variants.clone(),
+                schemas: chat.schemas.clone(),
+                tools: chat.tools.clone(),
+                tool_choice: chat.tool_choice.clone(),
+                parallel_tool_calls: chat.parallel_tool_calls,
+                description: chat.description.clone(),
+                experimentation,
+                evaluators: chat.evaluators.clone(),
+                all_explicit_templates_names: chat.all_explicit_templates_names.clone(),
+            }),
+            FunctionConfig::Json(json) => FunctionConfig::Json(FunctionConfigJson {
+                variants: json.variants.clone(),
+                schemas: json.schemas.clone(),
+                output_schema: json.output_schema.clone(),
+                json_mode_tool_call_config: json.json_mode_tool_call_config.clone(),
+                description: json.description.clone(),
+                experimentation,
+                evaluators: json.evaluators.clone(),
+                all_explicit_template_names: json.all_explicit_template_names.clone(),
+            }),
+        })
     }
 
     pub fn tools(&self) -> Box<dyn Iterator<Item = &str> + '_> {

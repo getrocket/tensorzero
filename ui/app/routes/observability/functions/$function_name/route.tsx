@@ -7,6 +7,7 @@ import { useSnapshotHash } from "~/hooks/use-snapshot-hash";
 import {
   getConfigFromRequest,
   getFunctionConfig,
+  invalidateConfigCache,
 } from "~/utils/config/index.server";
 import BasicInfo from "./FunctionBasicInfo";
 import FunctionSchema from "./FunctionSchema";
@@ -20,7 +21,12 @@ import {
 } from "~/components/layout/PageLayout";
 import { FunctionTypeBadge } from "~/components/function/FunctionSelector";
 import { DEFAULT_FUNCTION } from "~/utils/constants";
-import type { FunctionConfig, TimeWindow } from "~/types/tensorzero";
+import type {
+  FunctionConfig,
+  TimeWindow,
+  UpdateExperimentationWeightsRequest,
+} from "~/types/tensorzero";
+import type { ExperimentationWeightsActionData } from "./ExperimentationWeightsEditor";
 import { getTensorZeroClient } from "~/utils/tensorzero.server";
 import { fetchVariantsSectionData } from "./variants-data.server";
 import { VariantsSection } from "./VariantsSection";
@@ -69,6 +75,50 @@ function FunctionDetailPageHeader({
       )}
     </PageHeader>
   );
+}
+
+export async function action({
+  request,
+  params,
+}: Route.ActionArgs): Promise<ExperimentationWeightsActionData> {
+  const { function_name } = params;
+  const formData = await request.formData();
+  const intent = formData.get("intent");
+  const client = getTensorZeroClient();
+
+  try {
+    if (intent === "update_experimentation_weights") {
+      const rawPayload = formData.get("payload");
+      if (typeof rawPayload !== "string") {
+        return {
+          ok: false,
+          error: "Missing experimentation weight payload.",
+        };
+      }
+      const payload = JSON.parse(
+        rawPayload,
+      ) as UpdateExperimentationWeightsRequest;
+      await client.updateExperimentationWeights(function_name, payload);
+      invalidateConfigCache();
+      return { ok: true };
+    }
+
+    if (intent === "reset_experimentation_weights") {
+      await client.clearExperimentationWeights(function_name);
+      invalidateConfigCache();
+      return { ok: true };
+    }
+
+    return { ok: false, error: "Unsupported action." };
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : "Failed to update experimentation weights.",
+    };
+  }
 }
 
 export async function loader({ request, params }: Route.LoaderArgs) {

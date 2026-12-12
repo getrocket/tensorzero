@@ -1,6 +1,7 @@
 import { getTensorZeroClient } from "~/utils/tensorzero.server";
 import type {
   FunctionConfig,
+  GetExperimentationWeightsResponse,
   GetVariantSamplingProbabilitiesResponse,
   TimeWindow,
 } from "~/types/tensorzero";
@@ -16,6 +17,7 @@ export type ExperimentationSectionData = {
       >
     | undefined;
   variant_sampling_probabilities: GetVariantSamplingProbabilitiesResponse["probabilities"];
+  experimentation_weights: GetExperimentationWeightsResponse;
 };
 
 export async function fetchExperimentationSectionData(params: {
@@ -44,18 +46,26 @@ export async function fetchExperimentationSectionData(params: {
         }
       : null;
 
-  const [feedback_timeseries, variant_sampling_probabilities] =
-    await Promise.all([
-      feedbackParams
-        ? client.getCumulativeFeedbackTimeseries({
-            function_name,
-            ...feedbackParams,
-            time_window: time_granularity,
-            max_periods: 10,
-          })
-        : Promise.resolve(undefined),
-      variantSamplingProbabilitiesPromise,
-    ]);
+  const [
+    feedback_timeseries,
+    variant_sampling_probabilities,
+    experimentation_weights,
+  ] = await Promise.all([
+    feedbackParams
+      ? client.getCumulativeFeedbackTimeseries({
+          function_name,
+          ...feedbackParams,
+          time_window: time_granularity,
+          max_periods: 10,
+        })
+      : Promise.resolve(undefined),
+    variantSamplingProbabilitiesPromise,
+    client.getExperimentationWeights(function_name),
+  ]);
 
-  return { feedback_timeseries, variant_sampling_probabilities };
+  return {
+    feedback_timeseries,
+    variant_sampling_probabilities,
+    experimentation_weights,
+  };
 }

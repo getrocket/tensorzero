@@ -648,6 +648,45 @@ async fn run() -> Result<(), ExitCode> {
 
     validate_postgres_extensions_for_postgres_primary(&gateway_handle).await?;
 
+    // Load any persisted experimentation weight overrides before serving traffic,
+    // and poll periodically so multiple gateway replicas stay in sync.
+    if gateway_handle
+        .app_state
+        .postgres_connection_info()
+        .get_pool()
+        .is_some()
+    {
+        gateway_handle
+            .app_state
+            .sync_experimentation_overrides_from_postgres()
+            .await
+            .log_err_pretty(
+                "Failed to load initial experimentation weight overrides from Postgres",
+            )?;
+
+        let poller_state = gateway_handle.app_state.clone();
+        let poller_shutdown = gateway_handle.app_state.shutdown_token.clone();
+        gateway_handle.app_state.deferred_tasks.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Consume the immediate first tick since initial sync already ran above.
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    () = poller_shutdown.cancelled() => break,
+                    _ = interval.tick() => {
+                        if let Err(e) = poller_state.sync_experimentation_overrides_from_postgres().await {
+                            tracing::error!(
+                                error = %e,
+                                "Failed to poll experimentation weight overrides from Postgres"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // Start autopilot worker if configured
     let autopilot_worker_handle = spawn_autopilot_worker_if_configured(&gateway_handle).await?;
 
