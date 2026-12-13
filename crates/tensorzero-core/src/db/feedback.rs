@@ -387,6 +387,8 @@ pub struct GetVariantPerformanceParams<'a> {
     pub time_window: TimeWindow,
     /// Optional variant name filter. If provided, only returns data for this variant.
     pub variant_name: Option<&'a str>,
+    /// Optional inclusive UTC lower bound on inference timestamp (`i.timestamp >= start_time`).
+    pub start_time: Option<DateTime<Utc>>,
 }
 
 /// Row returned from the variant performance query.

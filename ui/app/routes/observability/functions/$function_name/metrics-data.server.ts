@@ -1,6 +1,12 @@
 import { getTensorZeroClient } from "~/utils/tensorzero.server";
-import type { TimeWindow } from "~/types/tensorzero";
+import type { GetVariantSamplingProbabilitiesResponse } from "~/types/tensorzero";
 import type { getConfig } from "~/utils/config/index.server";
+import {
+  computePerformanceWindowBounds,
+  resolvePerformancePeriod,
+  type PerformancePeriod,
+  type PerformanceWindow,
+} from "~/components/function/variant/variant-performance-utils";
 
 export type MetricsSectionData = {
   metricsWithFeedback: Awaited<
@@ -15,30 +21,92 @@ export type MetricsSectionData = {
         >
       >["performances"]
     | undefined;
+  summary_performances:
+    | Awaited<
+        ReturnType<
+          ReturnType<typeof getTensorZeroClient>["getVariantPerformances"]
+        >
+      >["performances"]
+    | undefined;
+  activeVariantNames: string[] | undefined;
+  nowIso: string;
 };
 
 export async function fetchMetricsSectionData(params: {
   function_name: string;
   metric_name: string | undefined;
-  time_granularity: TimeWindow;
+  performance_window: PerformanceWindow;
+  time_granularity: PerformancePeriod;
+  variantSamplingProbabilitiesPromise: Promise<
+    GetVariantSamplingProbabilitiesResponse["probabilities"]
+  > | null;
   config: Awaited<ReturnType<typeof getConfig>>;
 }): Promise<MetricsSectionData> {
-  const { function_name, metric_name, time_granularity, config } = params;
+  const {
+    function_name,
+    metric_name,
+    performance_window,
+    time_granularity,
+    variantSamplingProbabilitiesPromise,
+    config,
+  } = params;
 
   const client = getTensorZeroClient();
+  const effectivePeriod = resolvePerformancePeriod(
+    performance_window,
+    time_granularity,
+  );
+  const nowMs = Date.now();
+  const { startTimeIso } = computePerformanceWindowBounds(
+    performance_window,
+    effectivePeriod,
+    nowMs,
+  );
+  const hasMetric = Boolean(metric_name && config.metrics[metric_name]);
 
-  const [metricsWithFeedback, variant_performances] = await Promise.all([
+  const [
+    metricsWithFeedback,
+    variant_performances,
+    summary_performances,
+    probabilities,
+  ] = await Promise.all([
     client.getFunctionMetricsWithFeedback(function_name),
-    metric_name && config.metrics[metric_name]
+    hasMetric && metric_name
       ? client
-          .getVariantPerformances(function_name, metric_name, time_granularity)
-          .then((response) =>
-            response.performances.length > 0
-              ? response.performances
-              : undefined,
+          .getVariantPerformances(
+            function_name,
+            metric_name,
+            effectivePeriod,
+            undefined,
+            startTimeIso,
           )
+          .then((response) => response.performances)
       : Promise.resolve(undefined),
+    hasMetric && metric_name
+      ? client
+          .getVariantPerformances(
+            function_name,
+            metric_name,
+            "cumulative",
+            undefined,
+            startTimeIso,
+          )
+          .then((response) => response.performances)
+      : Promise.resolve(undefined),
+    variantSamplingProbabilitiesPromise ?? Promise.resolve(undefined),
   ]);
 
-  return { metricsWithFeedback, variant_performances };
+  const activeVariantNames = probabilities
+    ? Object.entries(probabilities)
+        .filter(([, prob]) => prob !== undefined && prob > 0)
+        .map(([name]) => name)
+    : undefined;
+
+  return {
+    metricsWithFeedback,
+    variant_performances,
+    summary_performances,
+    activeVariantNames,
+    nowIso: new Date(nowMs).toISOString(),
+  };
 }

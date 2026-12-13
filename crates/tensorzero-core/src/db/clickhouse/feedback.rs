@@ -512,6 +512,15 @@ fn build_variant_performance_query(
         None => "",
     };
 
+    // Build start_time filter if specified
+    let start_time_filter = match params.start_time {
+        Some(start_time) => {
+            query_params.insert("start_time".to_string(), start_time.to_rfc3339());
+            " AND i.timestamp >= parseDateTimeBestEffort({start_time:String})"
+        }
+        None => "",
+    };
+
     let query = match (params.metric_level(), &params.time_window) {
         // Episode-level metric with cumulative time window
         (MetricConfigLevel::Episode, TimeWindow::Cumulative) => format!(
@@ -532,7 +541,7 @@ fn build_variant_performance_query(
                 ) f ON i.episode_id = f.target_id AND f.rn = 1
                 WHERE
                     i.function_name = {{function_name:String}}
-                    {variant_filter}
+                    {variant_filter}{start_time_filter}
                 GROUP BY
                     variant_name,
                     episode_id
@@ -575,7 +584,7 @@ fn build_variant_performance_query(
                     ) f ON i.episode_id = f.target_id AND f.rn = 1
                     WHERE
                         i.function_name = {{function_name:String}}
-                        {variant_filter}
+                        {variant_filter}{start_time_filter}
                     GROUP BY
                         period_start,
                         variant_name,
@@ -619,7 +628,7 @@ fn build_variant_performance_query(
                 WHERE metric_name = {{metric_name:String}}
             ) f ON i.id = f.target_id AND f.rn = 1
             WHERE
-                i.function_name = {{function_name:String}}{variant_filter}
+                i.function_name = {{function_name:String}}{variant_filter}{start_time_filter}
             GROUP BY
                 variant_name
             ORDER BY
@@ -650,7 +659,7 @@ fn build_variant_performance_query(
                     WHERE metric_name = {{metric_name:String}}
                 ) f ON i.id = f.target_id AND f.rn = 1
                 WHERE
-                    i.function_name = {{function_name:String}}{variant_filter}
+                    i.function_name = {{function_name:String}}{variant_filter}{start_time_filter}
                 GROUP BY
                     period_start,
                     variant_name
@@ -2340,6 +2349,7 @@ mod tests {
             metric_config: &metric_config,
             time_window: TimeWindow::Cumulative,
             variant_name: None,
+            start_time: None,
         };
 
         let (query, query_params) = build_variant_performance_query(&params);
@@ -2383,6 +2393,7 @@ mod tests {
             metric_config: &metric_config,
             time_window: TimeWindow::Week,
             variant_name: None,
+            start_time: None,
         };
 
         let (query, query_params) = build_variant_performance_query(&params);
@@ -2415,6 +2426,7 @@ mod tests {
             metric_config: &metric_config,
             time_window: TimeWindow::Cumulative,
             variant_name: None,
+            start_time: None,
         };
 
         let (query, query_params) = build_variant_performance_query(&params);
@@ -2443,6 +2455,7 @@ mod tests {
             metric_config: &metric_config,
             time_window: TimeWindow::Day,
             variant_name: None,
+            start_time: None,
         };
 
         let (query, query_params) = build_variant_performance_query(&params);
@@ -2477,6 +2490,7 @@ mod tests {
             metric_config: &metric_config,
             time_window: TimeWindow::Cumulative,
             variant_name: Some("specific_variant"),
+            start_time: None,
         };
 
         let (query, query_params) = build_variant_performance_query(&params);
@@ -2492,6 +2506,34 @@ mod tests {
     }
 
     #[test]
+    fn test_build_variant_performance_query_with_start_time() {
+        let metric_config = make_inference_level_boolean_metric();
+        let start_time = chrono::DateTime::parse_from_rfc3339("2026-11-09T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let params = GetVariantPerformanceParams {
+            function_name: "test_function",
+            function_type: FunctionConfigType::Chat,
+            metric_name: "success",
+            metric_config: &metric_config,
+            time_window: TimeWindow::Week,
+            variant_name: None,
+            start_time: Some(start_time),
+        };
+
+        let (query, query_params) = build_variant_performance_query(&params);
+
+        assert_query_contains(
+            &query,
+            "AND i.timestamp >= parseDateTimeBestEffort({start_time:String})",
+        );
+        assert_eq!(
+            query_params.get("start_time"),
+            Some(&start_time.to_rfc3339())
+        );
+    }
+
+    #[test]
     fn test_build_variant_performance_query_boolean_metric() {
         let metric_config = make_inference_level_boolean_metric();
         let params = GetVariantPerformanceParams {
@@ -2501,6 +2543,7 @@ mod tests {
             metric_config: &metric_config,
             time_window: TimeWindow::Month,
             variant_name: None,
+            start_time: None,
         };
 
         let (query, query_params) = build_variant_performance_query(&params);
@@ -2554,6 +2597,7 @@ mod tests {
             metric_config: &metric_config,
             time_window: TimeWindow::Cumulative,
             variant_name: None,
+            start_time: None,
         };
 
         let result = conn.get_variant_performances(params).await.unwrap();
@@ -2592,6 +2636,7 @@ mod tests {
             metric_config: &metric_config,
             time_window: TimeWindow::Cumulative,
             variant_name: None,
+            start_time: None,
         };
 
         let result = conn.get_variant_performances(params).await.unwrap();
@@ -2624,6 +2669,7 @@ mod tests {
             metric_config: &metric_config,
             time_window: TimeWindow::Week,
             variant_name: None,
+            start_time: None,
         };
 
         let result = conn.get_variant_performances(params).await.unwrap();

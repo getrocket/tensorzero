@@ -39,6 +39,10 @@ import { VariantUsageSection } from "./VariantUsageSection";
 import { fetchMetricsSectionData } from "./metrics-data.server";
 import { MetricsSection } from "./MetricsSection";
 import {
+  parsePerformancePeriod,
+  parsePerformanceWindow,
+} from "~/components/function/variant/variant-performance-utils";
+import {
   countInferences,
   fetchInferencesSectionData,
 } from "./inferences-data.server";
@@ -129,8 +133,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const afterInference = url.searchParams.get("afterInference");
   const limit = Number(url.searchParams.get("limit")) || 10;
   const metric_name = url.searchParams.get("metric_name") || undefined;
-  const time_granularity = (url.searchParams.get("time_granularity") ||
-    "week") as TimeWindow;
+  const performance_window = parsePerformanceWindow(
+    url.searchParams.get("perf_window"),
+  );
+  const time_granularity = parsePerformancePeriod(
+    url.searchParams.get("time_granularity"),
+  );
   const throughput_time_granularity = (url.searchParams.get(
     "throughput_time_granularity",
   ) || "week") as TimeWindow;
@@ -185,7 +193,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     metricsData: fetchMetricsSectionData({
       function_name,
       metric_name,
+      performance_window,
       time_granularity,
+      variantSamplingProbabilitiesPromise,
       config,
     }),
     inferenceCountPromise,
@@ -247,7 +257,11 @@ export default function FunctionDetailPage({
           locationKey={location.key}
         />
 
-        <MetricsSection metricsData={metricsData} locationKey={location.key} />
+        <MetricsSection
+          metricsData={metricsData}
+          functionName={function_name}
+          locationKey={location.key}
+        />
 
         <SectionLayout>
           <SectionHeader heading="Schemas" />

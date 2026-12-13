@@ -361,6 +361,7 @@ struct VariantPerformancesQueryParams<'a> {
     time_bucket_expr: &'a str,
     metric_level: MetricConfigLevel,
     variant_name: Option<&'a str>,
+    start_time: Option<DateTime<Utc>>,
 }
 
 /// Builds a query for variant performances.
@@ -413,6 +414,11 @@ fn build_variant_performances_episode_query(
     if let Some(vn) = params.variant_name {
         qb.push(" AND i.variant_name = ");
         qb.push_bind(vn);
+    }
+
+    if let Some(start_time) = params.start_time {
+        qb.push(" AND i.created_at >= ");
+        qb.push_bind(start_time);
     }
 
     qb.push(
@@ -474,6 +480,11 @@ fn build_variant_performances_inference_query(
     if let Some(vn) = params.variant_name {
         qb.push(" AND i.variant_name = ");
         qb.push_bind(vn);
+    }
+
+    if let Some(start_time) = params.start_time {
+        qb.push(" AND i.created_at >= ");
+        qb.push_bind(start_time);
     }
 
     qb.push(" GROUP BY period_start, i.variant_name ORDER BY period_start ASC, i.variant_name ASC");
@@ -813,6 +824,7 @@ impl FeedbackQueries for PostgresConnectionInfo {
             time_bucket_expr,
             metric_level,
             variant_name: params.variant_name,
+            start_time: params.start_time,
         };
 
         let mut qb = build_variant_performances_query(&query_params);
@@ -2199,6 +2211,7 @@ mod tests {
             time_bucket_expr: "date_trunc('day', i.created_at)",
             metric_level: MetricConfigLevel::Inference,
             variant_name: None,
+            start_time: None,
         };
         let qb = build_variant_performances_query(&params);
         let sql_str = qb.sql();
@@ -2235,6 +2248,7 @@ mod tests {
             time_bucket_expr: "date_trunc('hour', i.created_at)",
             metric_level: MetricConfigLevel::Inference,
             variant_name: None,
+            start_time: None,
         };
         let qb = build_variant_performances_query(&params);
         let sql_str = qb.sql();
@@ -2271,6 +2285,7 @@ mod tests {
             time_bucket_expr: "date_trunc('day', i.created_at)",
             metric_level: MetricConfigLevel::Inference,
             variant_name: Some("my_variant"),
+            start_time: None,
         };
         let qb = build_variant_performances_query(&params);
         let sql_str = qb.sql();
@@ -2307,6 +2322,7 @@ mod tests {
             time_bucket_expr: "date_trunc('day', i.created_at)",
             metric_level: MetricConfigLevel::Episode,
             variant_name: None,
+            start_time: None,
         };
         let qb = build_variant_performances_query(&params);
         let sql_str = qb.sql();
@@ -2353,6 +2369,7 @@ mod tests {
             time_bucket_expr: "date_trunc('day', i.created_at)",
             metric_level: MetricConfigLevel::Episode,
             variant_name: Some("my_variant"),
+            start_time: None,
         };
         let qb = build_variant_performances_query(&params);
         let sql_str = qb.sql();
@@ -2399,6 +2416,7 @@ mod tests {
             time_bucket_expr: "'1970-01-01 00:00:00'::TIMESTAMPTZ",
             metric_level: MetricConfigLevel::Inference,
             variant_name: None,
+            start_time: None,
         };
         let qb = build_variant_performances_query(&params);
         let sql_str = qb.sql();
@@ -2408,6 +2426,31 @@ mod tests {
         assert!(
             sql.contains("'1970-01-01 00:00:00'::TIMESTAMPTZ as period_start"),
             "Query should use cumulative timestamp"
+        );
+    }
+
+    #[test]
+    fn test_build_variant_performances_query_with_start_time() {
+        let start_time = DateTime::parse_from_rfc3339("2026-11-09T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let params = VariantPerformancesQueryParams {
+            metric_name: "my_metric",
+            function_name: "my_function",
+            inference_table: "tensorzero.chat_inferences",
+            metric_table: "tensorzero.boolean_metric_feedback",
+            value_cast: "value::INT::DOUBLE PRECISION",
+            time_bucket_expr: "date_trunc('week', i.created_at)",
+            metric_level: MetricConfigLevel::Inference,
+            variant_name: None,
+            start_time: Some(start_time),
+        };
+        let qb = build_variant_performances_query(&params);
+        let sql_str = qb.sql();
+
+        assert!(
+            sql_str.contains("WHERE i.function_name = $2 AND i.created_at >= $3"),
+            "Expected start_time predicate in SQL: {sql_str}"
         );
     }
 }

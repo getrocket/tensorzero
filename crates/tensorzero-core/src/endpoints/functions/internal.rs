@@ -2,6 +2,7 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
@@ -99,6 +100,8 @@ pub struct VariantPerformancesQueryParams {
     pub time_window: TimeWindow,
     /// Optional variant name to filter by
     pub variant_name: Option<String>,
+    /// Optional inclusive UTC lower bound on inference timestamp (RFC 3339)
+    pub start_time: Option<DateTime<Utc>>,
 }
 
 /// Response containing variant performance statistics
@@ -131,6 +134,7 @@ pub async fn get_variant_performances_handler(
         &params.metric_name,
         params.time_window,
         params.variant_name.as_deref(),
+        params.start_time,
     )
     .await?;
     Ok(Json(response))
@@ -147,6 +151,7 @@ pub async fn get_variant_performances(
     metric_name: &str,
     time_window: TimeWindow,
     variant_name: Option<&str>,
+    start_time: Option<DateTime<Utc>>,
 ) -> Result<VariantPerformancesResponse, Error> {
     // Get function config to determine the function type
     let function_config = get_function(&config.functions, function_name)?;
@@ -176,6 +181,7 @@ pub async fn get_variant_performances(
         metric_config,
         time_window,
         variant_name,
+        start_time,
     };
 
     let performances = clickhouse.get_variant_performances(params).await?;
@@ -300,6 +306,7 @@ mod tests {
             "accuracy",
             TimeWindow::Cumulative,
             None,
+            None,
         )
         .await;
 
@@ -331,6 +338,7 @@ mod tests {
             "test_function",
             "nonexistent_metric",
             TimeWindow::Cumulative,
+            None,
             None,
         )
         .await;
@@ -367,6 +375,7 @@ mod tests {
             "accuracy",
             TimeWindow::Cumulative,
             Some("nonexistent_variant"),
+            None,
         )
         .await;
 
@@ -439,6 +448,7 @@ mod tests {
             "accuracy",
             TimeWindow::Cumulative,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -464,11 +474,15 @@ mod tests {
         .unwrap()
         .into_config_without_writing_for_tests();
 
+        let start_time = DateTime::parse_from_rfc3339("2026-11-09T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let mut mock_clickhouse = MockFeedbackQueries::new();
         mock_clickhouse
             .expect_get_variant_performances()
-            .withf(|params| {
+            .withf(move |params| {
                 assert_eq!(params.variant_name, Some("variant_a"));
+                assert_eq!(params.start_time, Some(start_time));
                 true
             })
             .times(1)
@@ -492,6 +506,7 @@ mod tests {
             "accuracy",
             TimeWindow::Week,
             Some("variant_a"),
+            Some(start_time),
         )
         .await
         .unwrap();

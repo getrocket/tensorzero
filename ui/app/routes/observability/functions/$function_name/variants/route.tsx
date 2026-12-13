@@ -23,8 +23,16 @@ import {
 } from "~/utils/config/index.server";
 import { countInferencesForVariant } from "~/utils/clickhouse/inference.server";
 import { getTensorZeroClient } from "~/utils/tensorzero.server";
-import type { TimeWindow, UiConfig } from "~/types/tensorzero";
+import type { UiConfig } from "~/types/tensorzero";
 import { VariantPerformance } from "~/components/function/variant/VariantPerformance";
+import {
+  computePerformanceWindowBounds,
+  parsePerformancePeriod,
+  parsePerformanceWindow,
+  resolvePerformancePeriod,
+  type PerformancePeriod,
+  type PerformanceWindow,
+} from "~/components/function/variant/variant-performance-utils";
 import { MetricSelector } from "~/components/function/variant/MetricSelector";
 import type { Route } from "./+types/route";
 import { AskAutopilotButton } from "~/components/autopilot/AskAutopilotButton";
@@ -58,11 +66,19 @@ type MetricsWithFeedbackData = Awaited<
 >;
 
 type VariantPerformanceData =
-  | Awaited<
-      ReturnType<
-        ReturnType<typeof getTensorZeroClient>["getVariantPerformances"]
-      >
-    >["performances"]
+  | {
+      performances: Awaited<
+        ReturnType<
+          ReturnType<typeof getTensorZeroClient>["getVariantPerformances"]
+        >
+      >["performances"];
+      summaryPerformances: Awaited<
+        ReturnType<
+          ReturnType<typeof getTensorZeroClient>["getVariantPerformances"]
+        >
+      >["performances"];
+      nowIso: string;
+    }
   | undefined;
 
 type InferencesTableData = {
@@ -77,20 +93,41 @@ async function fetchVariantPerformance(
   function_name: string,
   variant_name: string,
   metric_name: string | undefined,
-  time_granularity: string,
+  performance_window: PerformanceWindow,
+  performance_period: PerformancePeriod,
   config: UiConfig,
 ): Promise<VariantPerformanceData> {
   if (!metric_name || !config.metrics[metric_name]) {
     return undefined;
   }
   const client = getTensorZeroClient();
-  const response = await client.getVariantPerformances(
-    function_name,
-    metric_name,
-    time_granularity as TimeWindow,
-    variant_name,
+  const nowMs = Date.now();
+  const { startTimeIso } = computePerformanceWindowBounds(
+    performance_window,
+    performance_period,
+    nowMs,
   );
-  return response.performances.length > 0 ? response.performances : undefined;
+  const [seriesRes, summaryRes] = await Promise.all([
+    client.getVariantPerformances(
+      function_name,
+      metric_name,
+      performance_period,
+      variant_name,
+      startTimeIso,
+    ),
+    client.getVariantPerformances(
+      function_name,
+      metric_name,
+      "cumulative",
+      variant_name,
+      startTimeIso,
+    ),
+  ]);
+  return {
+    performances: seriesRes.performances,
+    summaryPerformances: summaryRes.performances,
+    nowIso: new Date(nowMs).toISOString(),
+  };
 }
 
 async function fetchInferencesTable(
@@ -137,7 +174,13 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   const afterInference = url.searchParams.get("afterInference");
   const limit = Number(url.searchParams.get("limit")) || 10;
   const metric_name = url.searchParams.get("metric_name") || undefined;
-  const time_granularity = url.searchParams.get("time_granularity") || "week";
+  const performance_window = parsePerformanceWindow(
+    url.searchParams.get("perf_window"),
+  );
+  const performance_period = resolvePerformancePeriod(
+    performance_window,
+    parsePerformancePeriod(url.searchParams.get("time_granularity")),
+  );
 
   if (limit > 100) {
     throw data("Limit cannot exceed 100", { status: 400 });
@@ -163,7 +206,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
       function_name,
       variant_name,
       metric_name,
-      time_granularity,
+      performance_window,
+      performance_period,
       config,
     ),
     // Inferences section - split into table data and count
@@ -283,8 +327,10 @@ function VariantPerformanceContent({
   }
   return (
     <VariantPerformance
-      variant_performances={data}
+      variant_performances={data.performances}
+      summary_performances={data.summaryPerformances}
       metric_name={metric_name}
+      nowIso={data.nowIso}
       singleVariantMode
     />
   );

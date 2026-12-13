@@ -479,6 +479,7 @@ async fn test_get_variant_performances_inference_level_cumulative(conn: impl Fee
         metric_config: &metric_config,
         time_window: TimeWindow::Cumulative,
         variant_name: None,
+        start_time: None,
     };
 
     let results = conn.get_variant_performances(params).await.unwrap();
@@ -515,6 +516,7 @@ async fn test_get_variant_performances_inference_level_week(conn: impl FeedbackQ
         metric_config: &metric_config,
         time_window: TimeWindow::Week,
         variant_name: None,
+        start_time: None,
     };
 
     let results = conn.get_variant_performances(params).await.unwrap();
@@ -552,6 +554,7 @@ async fn test_get_variant_performances_episode_level_cumulative(conn: impl Feedb
         metric_config: &metric_config,
         time_window: TimeWindow::Cumulative,
         variant_name: None,
+        start_time: None,
     };
 
     let results = conn.get_variant_performances(params).await.unwrap();
@@ -589,6 +592,7 @@ async fn test_get_variant_performances_episode_level_week(conn: impl FeedbackQue
         metric_config: &metric_config,
         time_window: TimeWindow::Week,
         variant_name: None,
+        start_time: None,
     };
 
     let results = conn.get_variant_performances(params).await.unwrap();
@@ -629,6 +633,7 @@ async fn test_get_variant_performances_with_variant_filter(conn: impl FeedbackQu
         metric_config: &metric_config,
         time_window: TimeWindow::Cumulative,
         variant_name: None,
+        start_time: None,
     };
 
     let all_results = conn.get_variant_performances(params_all).await.unwrap();
@@ -644,6 +649,7 @@ async fn test_get_variant_performances_with_variant_filter(conn: impl FeedbackQu
         metric_config: &metric_config,
         time_window: TimeWindow::Cumulative,
         variant_name: Some(target_variant.as_str()),
+        start_time: None,
     };
 
     let filtered_results = conn
@@ -678,6 +684,7 @@ async fn test_get_variant_performances_empty_for_nonexistent_function(conn: impl
         metric_config: &metric_config,
         time_window: TimeWindow::Cumulative,
         variant_name: None,
+        start_time: None,
     };
 
     let results = conn.get_variant_performances(params).await.unwrap();
@@ -714,6 +721,7 @@ async fn test_get_variant_performances_different_time_windows(conn: impl Feedbac
             metric_config: &metric_config,
             time_window: time_window.clone(),
             variant_name: None,
+            start_time: None,
         };
 
         let results = conn.get_variant_performances(params).await;
@@ -746,6 +754,7 @@ async fn test_get_variant_performances_boolean_metric(conn: impl FeedbackQueries
         metric_config: &metric_config,
         time_window: TimeWindow::Cumulative,
         variant_name: None,
+        start_time: None,
     };
 
     let results = conn.get_variant_performances(params).await.unwrap();
@@ -778,6 +787,7 @@ async fn test_get_variant_performances_empty_for_nonexistent_metric(conn: impl F
         metric_config: &metric_config,
         time_window: TimeWindow::Week,
         variant_name: Some("gpt4o_initial_prompt"),
+        start_time: None,
     };
 
     let results = conn.get_variant_performances(params).await.unwrap();
@@ -806,6 +816,7 @@ async fn test_get_variant_performances_ask_question_solved_with_variant(
         metric_config: &metric_config,
         time_window: TimeWindow::Week,
         variant_name: Some("baseline"),
+        start_time: None,
     };
 
     let results = conn.get_variant_performances(params).await.unwrap();
@@ -898,6 +909,7 @@ async fn test_get_variant_performances_ask_question_num_questions_with_variant(
         metric_config: &metric_config,
         time_window: TimeWindow::Week,
         variant_name: Some("baseline"),
+        start_time: None,
     };
 
     let results = conn.get_variant_performances(params).await.unwrap();
@@ -1296,6 +1308,7 @@ async fn test_get_variant_performances_distinct_on_semantics(
         metric_config: &metric_config,
         time_window: TimeWindow::Cumulative,
         variant_name: Some("initial_prompt_gpt4o_mini"),
+        start_time: None,
     };
 
     let results = conn.get_variant_performances(params).await.unwrap();

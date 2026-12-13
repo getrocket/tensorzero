@@ -942,12 +942,16 @@ export class TensorZeroClient extends BaseTensorZeroClient {
     metricName: string,
     timeWindow: TimeWindow,
     variantName?: string,
+    startTime?: string,
   ): Promise<VariantPerformancesResponse> {
     const searchParams = new URLSearchParams();
     searchParams.append("metric_name", metricName);
     searchParams.append("time_window", timeWindow);
     if (variantName) {
       searchParams.append("variant_name", variantName);
+    }
+    if (startTime) {
+      searchParams.append("start_time", startTime);
     }
     const queryString = searchParams.toString();
     const endpoint = `/internal/functions/${encodeURIComponent(functionName)}/variant_performances?${queryString}`;
