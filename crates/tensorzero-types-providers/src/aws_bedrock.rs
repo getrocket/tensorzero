@@ -24,9 +24,53 @@ pub struct ConverseRequest {
     /// Tool configuration
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_config: Option<ToolConfig>,
+    /// Output configuration (e.g., structured JSON outputs)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_config: Option<OutputConfig>,
     /// Additional model-specific fields (e.g., thinking configuration)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub additional_model_request_fields: Option<AdditionalModelRequestFields>,
+}
+
+/// Output configuration for the Bedrock Converse API
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_format: Option<OutputFormat>,
+}
+
+/// Output format configuration
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputFormat {
+    #[serde(rename = "type")]
+    pub format_type: OutputFormatType,
+    pub structure: OutputFormatStructure,
+}
+
+/// Output format type
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputFormatType {
+    JsonSchema,
+}
+
+/// Output format structure
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OutputFormatStructure {
+    JsonSchema(JsonSchemaDefinition),
+}
+
+/// JSON schema definition for Bedrock Converse structured outputs
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsonSchemaDefinition {
+    /// Stringified JSON Schema Draft 2020-12
+    pub schema: String,
 }
 
 /// Additional model-specific request fields
@@ -38,17 +82,10 @@ pub struct AdditionalModelRequestFields {
 
 /// Thinking/extended reasoning configuration
 #[derive(Debug, Serialize)]
-pub struct ThinkingConfig {
-    #[serde(rename = "type")]
-    pub thinking_type: ThinkingType,
-    pub budget_tokens: i32,
-}
-
-/// Thinking type
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThinkingType {
-    Enabled,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ThinkingConfig {
+    Enabled { budget_tokens: i32 },
+    Adaptive,
 }
 
 /// A conversation message

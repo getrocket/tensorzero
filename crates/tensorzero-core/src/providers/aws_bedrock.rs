@@ -49,10 +49,11 @@ use crate::tool::{ToolCall, ToolCallChunk, ToolChoice as TensorZeroToolChoice};
 use tensorzero_types_providers::aws_bedrock::{
     self as types, AdditionalModelRequestFields, ContentBlock as BedrockContentBlock,
     ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStart, ContentBlockStartEvent,
-    ConverseRequest, ConverseResponse, InferenceConfig, Message, MessageStopEvent, MetadataEvent,
-    ResponseContentBlock, ResponseReasoningContent, Role, StopReason, SystemContentBlock,
-    ThinkingConfig, ThinkingType, Tool, ToolChoice, ToolConfig, ToolInputSchema, ToolResultContent,
-    ToolSpec,
+    ConverseRequest, ConverseResponse, InferenceConfig, JsonSchemaDefinition, Message,
+    MessageStopEvent, MetadataEvent, OutputConfig, OutputFormat, OutputFormatStructure,
+    OutputFormatType, ResponseContentBlock, ResponseReasoningContent, Role, StopReason,
+    SystemContentBlock, ThinkingConfig, Tool, ToolChoice, ToolConfig, ToolInputSchema,
+    ToolResultContent, ToolSpec,
 };
 use uuid::Uuid;
 
@@ -534,11 +535,10 @@ async fn prepare_request_body(
 ) -> Result<PreparedRequestBody, Error> {
     // Build the request body
     let mut converse_request =
-        build_converse_request(request, &request.inference_params_v2).await?;
+        build_converse_request(model_id, request, &request.inference_params_v2).await?;
 
-    // Add JSON prefill for Claude models in JSON mode
+    // Add JSON prefill for Claude models in json_mode = "on" (strict uses outputConfig.textFormat)
     if needs_json_prefill(model_id, request) {
-        warn_bedrock_strict_json_mode(request.json_mode);
         prefill_json_converse_request(&mut converse_request);
     }
 
@@ -579,6 +579,7 @@ async fn prepare_request_body(
 
 /// Build a ConverseRequest from a ModelInferenceRequest
 async fn build_converse_request(
+    model_id: &str,
     request: &ModelInferenceRequest<'_>,
     inference_params: &ChatCompletionInferenceParamsV2,
 ) -> Result<ConverseRequest, Error> {
@@ -625,19 +626,41 @@ async fn build_converse_request(
         None
     };
 
-    // Build additional model request fields (for thinking, etc.) and warn about unsupported params
-    let additional_model_request_fields = apply_inference_params(inference_params);
+    // Build additional model request fields (for thinking) and effort level
+    let (additional_model_request_fields, effort) =
+        apply_inference_params(model_id, inference_params)?;
+
+    // Build Converse outputConfig (structured output format and/or adaptive thinking effort)
+    let text_format = match (request.json_mode, request.output_schema) {
+        (ModelInferenceRequestJsonMode::Strict, Some(output_schema)) => Some(OutputFormat {
+            format_type: OutputFormatType::JsonSchema,
+            structure: OutputFormatStructure::JsonSchema(JsonSchemaDefinition {
+                schema: output_schema.to_string(),
+            }),
+        }),
+        _ => None,
+    };
+    let output_config = if effort.is_some() || text_format.is_some() {
+        Some(OutputConfig {
+            effort,
+            text_format,
+        })
+    } else {
+        None
+    };
 
     Ok(ConverseRequest {
         messages,
         system,
         inference_config,
         tool_config,
+        output_config,
         additional_model_request_fields,
     })
 }
 
-/// Check if JSON prefill is needed for Claude models
+/// Check if JSON prefill is needed for Claude models.
+/// Prefill is only used for json_mode=on; json_mode=strict uses Converse outputConfig.textFormat.
 fn needs_json_prefill(model_id: &str, request: &ModelInferenceRequest<'_>) -> bool {
     needs_json_prefill_raw(model_id, &request.function_type, request.json_mode)
 }
@@ -649,28 +672,15 @@ fn needs_json_prefill_raw(
 ) -> bool {
     model_id.contains("claude")
         && matches!(function_type, FunctionType::Json)
-        && matches!(
-            json_mode,
-            ModelInferenceRequestJsonMode::On | ModelInferenceRequestJsonMode::Strict
-        )
+        && matches!(json_mode, ModelInferenceRequestJsonMode::On)
 }
 
-/// Warn if json_mode=strict is used since Bedrock doesn't support Anthropic's output_format
-fn warn_bedrock_strict_json_mode(json_mode: ModelInferenceRequestJsonMode) {
-    if matches!(json_mode, ModelInferenceRequestJsonMode::Strict) {
-        tracing::warn!(
-            "AWS Bedrock does not support Anthropic's structured outputs feature. \
-            `json_mode = \"strict\"` will use prefill fallback instead of guaranteed schema compliance. \
-            For strict JSON schema enforcement, use direct Anthropic."
-        );
-    }
-}
-
-/// Apply inference params and build additional model request fields.
+/// Apply inference params and return `(additional_model_request_fields, output_config_effort)`.
 /// Uses destructuring to ensure all params are handled when new ones are added.
 fn apply_inference_params(
+    model_id: &str,
     inference_params: &ChatCompletionInferenceParamsV2,
-) -> Option<AdditionalModelRequestFields> {
+) -> Result<(Option<AdditionalModelRequestFields>, Option<String>), Error> {
     let ChatCompletionInferenceParamsV2 {
         reasoning_effort,
         service_tier,
@@ -678,12 +688,11 @@ fn apply_inference_params(
         verbosity,
     } = inference_params;
 
-    if reasoning_effort.is_some() {
-        warn_inference_parameter_not_supported(
-            PROVIDER_NAME,
-            "reasoning_effort",
-            Some("Tip: You might want to use `thinking` for this provider."),
-        );
+    if reasoning_effort.is_some() && thinking_budget_tokens.is_some() {
+        return Err(ErrorDetails::InvalidRequest {
+            message: "Cannot specify both `reasoning_effort` and `thinking_budget_tokens` for AWS Bedrock. Use `reasoning_effort` for adaptive thinking or `thinking_budget_tokens` for manual thinking.".to_string(),
+        }
+        .into());
     }
 
     if service_tier.is_some() {
@@ -694,13 +703,33 @@ fn apply_inference_params(
         warn_inference_parameter_not_supported(PROVIDER_NAME, "verbosity", None);
     }
 
-    // Build additional model request fields for thinking
-    thinking_budget_tokens.map(|budget_tokens| AdditionalModelRequestFields {
-        thinking: Some(ThinkingConfig {
-            thinking_type: ThinkingType::Enabled,
-            budget_tokens,
-        }),
-    })
+    let mut thinking = None;
+    let mut effort = None;
+
+    if let Some(level) = reasoning_effort {
+        if model_id.contains("claude") {
+            thinking = Some(ThinkingConfig::Adaptive);
+            effort = Some(level.clone());
+        } else {
+            warn_inference_parameter_not_supported(
+                PROVIDER_NAME,
+                "reasoning_effort",
+                Some("Tip: You might want to use `thinking` for this provider."),
+            );
+        }
+    }
+
+    if let Some(budget_tokens) = thinking_budget_tokens {
+        thinking = Some(ThinkingConfig::Enabled {
+            budget_tokens: *budget_tokens,
+        });
+    }
+
+    let additional_model_request_fields = thinking.map(|thinking| AdditionalModelRequestFields {
+        thinking: Some(thinking),
+    });
+
+    Ok((additional_model_request_fields, effort))
 }
 
 /// Add JSON prefill message to the request
@@ -1438,5 +1467,138 @@ mod tests {
         expect_that!(usage.output_tokens, eq(Some(30)));
         expect_that!(usage.provider_cache_read_input_tokens, eq(Some(40)));
         expect_that!(usage.provider_cache_write_input_tokens, eq(Some(10)));
+    }
+
+    #[tokio::test]
+    async fn test_converse_request_strict_json_and_reasoning_effort_claude() {
+        let output_schema = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {
+                "decision": { "type": "string", "enum": ["REACH_OUT", "MAYBE", "SKIP"] },
+                "confidence": { "type": "number" },
+                "reason": { "type": "string" }
+            },
+            "required": ["decision", "confidence", "reason"],
+            "additionalProperties": false
+        });
+        let request = ModelInferenceRequest {
+            inference_id: Uuid::now_v7(),
+            messages: vec![RequestMessage {
+                role: TensorZeroRole::User,
+                content: vec!["Evaluate candidate".to_string().into()],
+            }],
+            system: Some("Scoring brief".to_string()),
+            max_tokens: Some(4096),
+            json_mode: ModelInferenceRequestJsonMode::Strict,
+            function_type: FunctionType::Json,
+            output_schema: Some(&output_schema),
+            inference_params_v2: ChatCompletionInferenceParamsV2 {
+                reasoning_effort: Some("low".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let model_id = "global.anthropic.claude-opus-5-5";
+        assert!(!needs_json_prefill(model_id, &request));
+
+        let converse = build_converse_request(model_id, &request, &request.inference_params_v2)
+            .await
+            .unwrap();
+        let body = serde_json::to_value(&converse).unwrap();
+
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(body["outputConfig"]["effort"], "low");
+        assert_eq!(body["outputConfig"]["textFormat"]["type"], "json_schema");
+        let schema_str = body["outputConfig"]["textFormat"]["structure"]["jsonSchema"]["schema"]
+            .as_str()
+            .expect("Bedrock Converse jsonSchema.schema must be a JSON string");
+        let parsed_schema: serde_json::Value = serde_json::from_str(schema_str).unwrap();
+        assert_eq!(parsed_schema, output_schema);
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            serde_json::json!({
+                "thinking": { "type": "adaptive" }
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_converse_request_json_mode_on_still_prefills_claude() {
+        let output_schema = serde_json::json!({
+            "type": "object",
+            "properties": { "answer": { "type": "string" } },
+            "required": ["answer"],
+            "additionalProperties": false
+        });
+        let request = ModelInferenceRequest {
+            inference_id: Uuid::now_v7(),
+            messages: vec![RequestMessage {
+                role: TensorZeroRole::User,
+                content: vec!["Hello".to_string().into()],
+            }],
+            json_mode: ModelInferenceRequestJsonMode::On,
+            function_type: FunctionType::Json,
+            output_schema: Some(&output_schema),
+            ..Default::default()
+        };
+
+        let model_id = "us.anthropic.claude-3-5-sonnet-20241022-v2:0";
+        assert!(needs_json_prefill(model_id, &request));
+
+        let converse = build_converse_request(model_id, &request, &request.inference_params_v2)
+            .await
+            .unwrap();
+        let body = serde_json::to_value(&converse).unwrap();
+        assert!(body.get("outputConfig").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_converse_request_thinking_budget_and_conflict() {
+        let request = ModelInferenceRequest {
+            inference_id: Uuid::now_v7(),
+            messages: vec![RequestMessage {
+                role: TensorZeroRole::User,
+                content: vec!["Think".to_string().into()],
+            }],
+            inference_params_v2: ChatCompletionInferenceParamsV2 {
+                thinking_budget_tokens: Some(2048),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let converse = build_converse_request(
+            "global.anthropic.claude-opus-4-6-v1",
+            &request,
+            &request.inference_params_v2,
+        )
+        .await
+        .unwrap();
+        let body = serde_json::to_value(&converse).unwrap();
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            serde_json::json!({
+                "thinking": { "type": "enabled", "budget_tokens": 2048 }
+            })
+        );
+
+        let conflict_params = ChatCompletionInferenceParamsV2 {
+            reasoning_effort: Some("low".to_string()),
+            thinking_budget_tokens: Some(2048),
+            ..Default::default()
+        };
+        let err = build_converse_request(
+            "global.anthropic.claude-opus-5-5",
+            &request,
+            &conflict_params,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err.get_details(),
+            ErrorDetails::InvalidRequest { .. }
+        ));
     }
 }
